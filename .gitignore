@@ -1,0 +1,17 @@
+__pycache__/
+*.pyc
+# Proprietary or generated: never commit
+*.img
+*.zip
+*.elf
+*.mbn
+*.bin
+*.qcow2
+*.cap
+adbkey*
+*.exe
+*.run
+*.tgz
+*.tar*
+*.md5
+/private/

@@ -1,0 +1,51 @@
+SEV took the big lock and woke every CPU, even those in WFI or running. A
+32-bit Arm kernel executes SEV for each spinlock it releases, so a phone with
+one busy core spent its time waking the idle ones up. Set the event registers
+without the lock and only kick CPUs which wait in WFE.
+
+diff --git a/target/arm/tcg/op_helper.c b/target/arm/tcg/op_helper.c
+index c2fdad7..50f7035 100644
+--- a/target/arm/tcg/op_helper.c
++++ b/target/arm/tcg/op_helper.c
+@@ -472,12 +472,20 @@ void HELPER(sev)(CPUARMState *env)
+ {
+     CPUState *self = env_cpu(env), *cs;
+ 
+-    BQL_LOCK_GUARD();
+-
++    /*
++     * 32-bit Arm kernels execute SEV each time they release a spinlock, so
++     * leave alone the CPUs which do not wait for an event. The barrier pairs
++     * with the one in HELPER(wfe): either that CPU sees the event before it
++     * sleeps, or its halt reason is visible here.
++     */
++    CPU_FOREACH(cs) {
++        qatomic_set(&cpu_env(cs)->event_register, true);
++    }
++    smp_mb();   /* pairs with HELPER(wfe) */
+     CPU_FOREACH(cs) {
+-        ARMCPU *target_cpu = ARM_CPU(cs);
+-        target_cpu->env.event_register = true;
+-        if (cs != self) {
++        if (cs != self &&
++            qatomic_read(&cpu_env(cs)->halt_reason) == HALT_WFE) {
++            BQL_LOCK_GUARD();
+             qemu_cpu_kick(cs);
+         }
+     }
+@@ -634,6 +642,7 @@ void HELPER(wfe)(CPUARMState *env, uint32_t insn_len)
+     }
+ 
+     qatomic_set(&env->halt_reason, HALT_WFE);
++    smp_mb();   /* pairs with HELPER(sev) */
+     cs->exception_index = EXCP_HLT;
+     cs->halted = 1;
+     cpu_loop_exit(cs);
+@@ -729,6 +738,7 @@ void HELPER(wfet)(CPUARMState *env, uint32_t rd)
+     }
+ 
+     qatomic_set(&env->halt_reason, HALT_WFE);
++    smp_mb();   /* pairs with HELPER(sev) */
+     cs->exception_index = EXCP_HLT;
+     cs->halted = 1;
+     cpu_loop_exit(cs);

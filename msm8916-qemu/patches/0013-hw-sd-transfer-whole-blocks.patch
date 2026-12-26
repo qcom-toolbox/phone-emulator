@@ -1,0 +1,106 @@
+hw/sd: transfer whole blocks, and do not ask whether an eMMC is there
+
+Multi-block transfers went through the card one byte at a time, and each byte
+asked the block layer whether the medium is inserted. That starts a coroutine
+which goes down the whole chain of images, with the BQL held: the CPUs of a
+starting phone spent half of their time waiting for that.
+
+- Copy up to the end of the block at once.
+- An eMMC is soldered, so ask only for cards.
+
+--- a/hw/sd/sd.c
++++ b/hw/sd/sd.c
+@@ -983,7 +983,8 @@
+ 
+ static bool sd_get_inserted(SDState *sd)
+ {
+-    return sd->blk && blk_is_inserted(sd->blk);
++    /* An eMMC cannot be taken out, and asking takes long */
++    return sd->blk && (sd_is_emmc(sd) || blk_is_inserted(sd->blk));
+ }
+ 
+ static bool sd_get_readonly(SDState *sd)
+@@ -2596,7 +2597,7 @@
+     sd_rsp_type_t rtype;
+     int rsplen;
+ 
+-    if (!sd->blk || !blk_is_inserted(sd->blk)) {
++    if (!sd_get_inserted(sd)) {
+         return 0;
+     }
+ 
+@@ -2773,9 +2774,8 @@
+     unsigned int partition_access;
+     uint32_t blk_len;
+     int i;
+-    const uint8_t *value = buf;
+ 
+-    if (!sd->blk || !blk_is_inserted(sd->blk)) {
++    if (!sd_get_inserted(sd)) {
+         return length;
+     }
+ 
+@@ -2807,10 +2807,10 @@
+ 
+     case 25:  /* CMD25:  WRITE_MULTIPLE_BLOCK */
+         /*
+-         * Only read one byte at a time. We will be called again with the
++         * Only up to the end of the block. We will be called again with the
+          * remaining.
+          */
+-        length = 1;
++        length = MIN(length, blk_len - sd->data_offset);
+ 
+         if (sd->data_offset == 0) {
+             /* Start of the block - let's check the address is valid */
+@@ -2825,7 +2825,8 @@
+                 }
+             }
+         }
+-        sd->data[sd->data_offset++] = value[0];
++        memcpy(&sd->data[sd->data_offset], buf, length);
++        sd->data_offset += length;
+         if (sd->data_offset >= blk_len) {
+             /* TODO: Check CRC before committing */
+             sd->state = sd_programming_state;
+@@ -2928,9 +2929,8 @@
+     const uint8_t dummy_byte = 0x00;
+     unsigned int partition_access;
+     uint32_t blk_len;
+-    uint8_t *value = buf;
+ 
+-    if (!sd->blk || !blk_is_inserted(sd->blk)) {
++    if (!sd_get_inserted(sd)) {
+         memset(buf, dummy_byte, length);
+         return length;
+     }
+@@ -2969,15 +2969,15 @@
+ 
+     case 18:  /* CMD18:  READ_MULTIPLE_BLOCK */
+         /*
+-         * We will only read one byte at a time. We will be called again with
+-         * the remaining buffer.
++         * Only up to the end of the block. We will be called again with the
++         * remaining buffer.
+          */
+-        length = 1;
++        length = MIN(length, blk_len - sd->data_offset);
+ 
+         if (sd->data_offset == 0) {
+             if (!address_in_range(sd, "READ_MULTIPLE_BLOCK",
+                                   sd->data_start, blk_len)) {
+-                *value = dummy_byte;
++                memset(buf, dummy_byte, length);
+                 return length;
+             }
+             partition_access = sd->ext_csd[EXT_CSD_PART_CONFIG]
+@@ -2988,7 +2988,8 @@
+                 sd_blk_read(sd, sd->data_start, blk_len);
+             }
+         }
+-        *value = sd->data[sd->data_offset++];
++        memcpy(buf, &sd->data[sd->data_offset], length);
++        sd->data_offset += length;
+ 
+         if (sd->data_offset >= blk_len) {
+             sd->data_start += blk_len;

@@ -1,0 +1,2 @@
+# Linux scripts and patches break with Windows line ends
+* text=auto eol=lf

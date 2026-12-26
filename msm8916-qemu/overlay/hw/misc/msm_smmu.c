@@ -1,0 +1,382 @@
+/*
+ * Qualcomm SMMU (Arm SMMU architecture version 2)
+ *
+ * SPDX-License-Identifier: GPL-2.0-or-later
+ *
+ * Translates the addresses of devices with ARMv7 short-descriptor tables,
+ * which is what kernels for the MSM8916 use. Long descriptors, stage 2 and
+ * access permissions are not modelled. Nothing is cached, so invalidations
+ * have nothing to do.
+ *
+ * Registers: Arm IHI 0062 (SMMU architecture specification).
+ */
+
+#include "qemu/osdep.h"
+#include "hw/misc/msm_smmu.h"
+#include "hw/core/irq.h"
+#include "hw/core/qdev-properties.h"
+#include "migration/vmstate.h"
+#include "qapi/error.h"
+#include "qemu/bitops.h"
+#include "qemu/log.h"
+#include "qemu/main-loop.h"
+#include "qemu/module.h"
+#include "system/address-spaces.h"
+
+#define BANK_SIZE               0x1000
+
+/* Global registers */
+#define SMMU_CR0                0x000
+#define CR0_CLIENTPD            BIT(0)
+#define SMMU_IDR0               0x020
+#define IDR0_VALUE              (BIT(30) | BIT(28) | BIT(27) | NUM_MAPPINGS)
+#define SMMU_IDR1               0x024
+#define IDR1_BANK_PAGES_SHIFT   28
+#define SMMU_TLBGSTATUS         0x074
+#define SMMU_SMR(n)             (0x800 + (n) * 4)
+#define SMR_VALID               BIT(31)
+#define SMR_MASK(v)             extract32(v, 16, 15)
+#define SMR_ID(v)               extract32(v, 0, 15)
+#define SMMU_S2CR(n)            (0xc00 + (n) * 4)
+#define S2CR_TYPE(v)            extract32(v, 16, 2)
+#define S2CR_TYPE_TRANSLATE     0
+#define S2CR_TYPE_BYPASS        1
+#define S2CR_BANK(v)            extract32(v, 0, 8)
+/* As many as the Redmi 2's TrustZone looks at */
+#define NUM_MAPPINGS            128
+
+/* Registers of a context bank */
+#define CB_SCTLR                0x000
+#define SCTLR_M                 BIT(0)
+#define SCTLR_CFIE              BIT(6)
+#define CB_TTBR0                0x020
+#define CB_TTBR1                0x028
+#define CB_TTBCR                0x030
+#define TTBCR_EAE               BIT(31)
+#define TTBCR_N(v)              extract32(v, 0, 3)
+#define CB_PAR                  0x050
+#define PAR_FAULT               BIT(0)
+#define CB_FSR                  0x058
+#define FSR_TRANSLATION         BIT(1)
+#define FSR_FAULTS              0x400001fe
+#define CB_FAR                  0x060
+#define CB_FSYNR0               0x068
+#define CB_TLBSTATUS            0x7f4
+#define CB_ATS1PR               0x800
+#define CB_ATSR                 0x8f0
+
+struct MsmSmmuStream {
+    IOMMUMemoryRegion iommu;
+
+    MsmSmmuState *smmu;
+    uint32_t id;
+};
+
+static uint32_t *smmu_bank_reg(MsmSmmuState *s, unsigned bank, uint32_t offset)
+{
+    return &s->regs[(s->bank_offset + bank * BANK_SIZE + offset) / 4];
+}
+
+static void smmu_update_irq(MsmSmmuState *s)
+{
+    bool level = false;
+
+    for (unsigned i = 0; i < s->num_banks; i++) {
+        level |= (*smmu_bank_reg(s, i, CB_FSR) & FSR_FAULTS) &&
+                 (*smmu_bank_reg(s, i, CB_SCTLR) & SCTLR_CFIE);
+    }
+    qemu_set_irq(s->context_irq, level);
+}
+
+static uint32_t smmu_read_desc(uint32_t addr)
+{
+    return address_space_ldl_le(&address_space_memory, addr,
+                                MEMTXATTRS_UNSPECIFIED, NULL);
+}
+
+/* Walk the tables of a bank. *mask is set to the size of the page, minus 1 */
+static bool smmu_walk(MsmSmmuState *s, unsigned bank, uint32_t addr,
+                      hwaddr *out, uint32_t *mask)
+{
+    uint32_t ttbcr = *smmu_bank_reg(s, bank, CB_TTBCR);
+    unsigned n = TTBCR_N(ttbcr);
+    uint32_t table, desc;
+
+    if (ttbcr & TTBCR_EAE) {
+        qemu_log_mask(LOG_UNIMP, "%s: long descriptors\n", TYPE_MSM_SMMU);
+        return false;
+    }
+    if (n && addr >> (32 - n)) {
+        table = *smmu_bank_reg(s, bank, CB_TTBR1) & 0xffffc000;
+        desc = smmu_read_desc(table + (addr >> 20) * 4);
+    } else {
+        table = *smmu_bank_reg(s, bank, CB_TTBR0) &
+                MAKE_64BIT_MASK(14 - n, 18 + n);
+        desc = smmu_read_desc(table + (addr >> 20) * 4);
+    }
+    switch (desc & 3) {
+    case 1:
+        desc = smmu_read_desc((desc & 0xfffffc00) +
+                              extract32(addr, 12, 8) * 4);
+        switch (desc & 3) {
+        case 0:
+            return false;
+        case 1:
+            *mask = 0xffff;
+            break;
+        default:
+            *mask = 0xfff;
+            break;
+        }
+        break;
+    case 2:
+        *mask = desc & BIT(18) ? 0xffffff : 0xfffff;
+        break;
+    default:
+        return false;
+    }
+    *out = (desc & ~*mask) | (addr & *mask);
+    return true;
+}
+
+static IOMMUTLBEntry smmu_translate(IOMMUMemoryRegion *iommu, hwaddr addr,
+                                    IOMMUAccessFlags flag, int iommu_idx)
+{
+    MsmSmmuStream *stream = MSM_SMMU_STREAM(iommu);
+    MsmSmmuState *s = stream->smmu;
+    IOMMUTLBEntry entry = {
+        .target_as = &address_space_memory,
+        .iova = addr & ~0xfffULL,
+        .translated_addr = addr & ~0xfffULL,
+        .addr_mask = 0xfff,
+        .perm = IOMMU_RW,
+    };
+    uint32_t mask;
+    hwaddr out;
+    unsigned bank;
+    int i;
+
+    if (s->regs[SMMU_CR0 / 4] & CR0_CLIENTPD) {
+        return entry;
+    }
+    for (i = 0; i < NUM_MAPPINGS; i++) {
+        uint32_t smr = s->regs[SMMU_SMR(i) / 4];
+
+        if ((smr & SMR_VALID) &&
+            !((SMR_ID(smr) ^ stream->id) & ~SMR_MASK(smr) & 0x7fff)) {
+            break;
+        }
+    }
+    /* A stream nobody has configured passes, as before any set-up */
+    if (i == NUM_MAPPINGS) {
+        return entry;
+    }
+    if (S2CR_TYPE(s->regs[SMMU_S2CR(i) / 4]) == S2CR_TYPE_BYPASS) {
+        return entry;
+    }
+    bank = S2CR_BANK(s->regs[SMMU_S2CR(i) / 4]);
+    if (S2CR_TYPE(s->regs[SMMU_S2CR(i) / 4]) != S2CR_TYPE_TRANSLATE ||
+        bank >= s->num_banks) {
+        entry.perm = IOMMU_NONE;
+        return entry;
+    }
+    if (!(*smmu_bank_reg(s, bank, CB_SCTLR) & SCTLR_M)) {
+        return entry;
+    }
+    if (!smmu_walk(s, bank, addr, &out, &mask)) {
+        /* The display and the GPU come here without the big lock */
+        BQL_LOCK_GUARD();
+
+        entry.perm = IOMMU_NONE;
+        if (flag != IOMMU_NONE &&
+            !(*smmu_bank_reg(s, bank, CB_FSR) & FSR_FAULTS)) {
+            *smmu_bank_reg(s, bank, CB_FSR) |= FSR_TRANSLATION;
+            *smmu_bank_reg(s, bank, CB_FAR) = addr;
+            *smmu_bank_reg(s, bank, CB_FSYNR0) = 0;
+            smmu_update_irq(s);
+        }
+        qemu_log_mask(LOG_GUEST_ERROR, "%s: stream 0x%x: no translation for "
+                      "0x%" HWADDR_PRIx "\n", TYPE_MSM_SMMU, stream->id, addr);
+        return entry;
+    }
+    entry.translated_addr = out & ~0xfffULL;
+    return entry;
+}
+
+static uint64_t smmu_read(void *opaque, hwaddr addr, unsigned size)
+{
+    MsmSmmuState *s = opaque;
+
+    if (addr >= s->bank_offset) {
+        switch (addr % BANK_SIZE) {
+        case CB_TLBSTATUS:
+        case CB_ATSR:
+            return 0;                   /* Never busy */
+        }
+        return s->regs[addr / 4];
+    }
+    switch (addr & 0x3ff) {             /* Secure and non-secure alias */
+    case SMMU_TLBGSTATUS:
+        if (addr < 0x800) {
+            return 0;
+        }
+        break;
+    case SMMU_IDR0:
+        if (addr == SMMU_IDR0) {
+            return IDR0_VALUE;
+        }
+        break;
+    case SMMU_IDR1:
+        if (addr == SMMU_IDR1) {
+            return (ctz32(s->bank_offset / BANK_SIZE) - 1) <<
+                   IDR1_BANK_PAGES_SHIFT | s->num_banks;
+        }
+        break;
+    }
+    return s->regs[addr / 4];
+}
+
+static void smmu_write(void *opaque, hwaddr addr, uint64_t value,
+                       unsigned size)
+{
+    MsmSmmuState *s = opaque;
+    unsigned bank = (addr - s->bank_offset) / BANK_SIZE;
+
+    if (addr >= s->bank_offset) {
+        switch (addr % BANK_SIZE) {
+        case CB_FSR:
+            s->regs[addr / 4] &= ~value;
+            smmu_update_irq(s);
+            return;
+        case CB_ATS1PR: {
+            uint32_t mask;
+            hwaddr out;
+
+            *smmu_bank_reg(s, bank, CB_PAR) =
+                smmu_walk(s, bank, value & ~0xfff, &out, &mask) ?
+                out & ~0xfff : PAR_FAULT;
+            return;
+        }
+        }
+    }
+    s->regs[addr / 4] = value;
+    if (addr >= s->bank_offset && addr % BANK_SIZE == CB_SCTLR) {
+        smmu_update_irq(s);
+    }
+}
+
+static const MemoryRegionOps smmu_ops = {
+    .read = smmu_read,
+    .write = smmu_write,
+    .endianness = DEVICE_LITTLE_ENDIAN,
+    .valid = {
+        .min_access_size = 4,
+        .max_access_size = 8,
+    },
+    .impl = {
+        .min_access_size = 4,
+        .max_access_size = 4,
+    },
+};
+
+MemoryRegion *msm_smmu_add_stream(MsmSmmuState *s, const char *name,
+                                  uint32_t stream_id)
+{
+    MsmSmmuStream *stream = g_new0(MsmSmmuStream, 1);
+
+    assert(s->num_streams < MSM_SMMU_MAX_STREAMS);
+    memory_region_init_iommu(stream, sizeof(*stream), TYPE_MSM_SMMU_STREAM,
+                             OBJECT(s), name, 4ULL << 30);
+    stream->smmu = s;
+    stream->id = stream_id;
+    s->stream[s->num_streams++] = stream;
+    return MEMORY_REGION(stream);
+}
+
+static void smmu_reset_hold(Object *obj, ResetType type)
+{
+    MsmSmmuState *s = MSM_SMMU(obj);
+
+    memset(s->regs, 0, memory_region_size(&s->iomem));
+    s->regs[SMMU_CR0 / 4] = CR0_CLIENTPD;
+    smmu_update_irq(s);
+}
+
+static void smmu_realize(DeviceState *dev, Error **errp)
+{
+    MsmSmmuState *s = MSM_SMMU(dev);
+    uint64_t size = s->bank_offset + s->num_banks * BANK_SIZE;
+
+    if (!is_power_of_2(s->bank_offset) || s->bank_offset < 2 * BANK_SIZE ||
+        !s->num_banks || s->num_banks > 128) {
+        error_setg(errp, "%s: impossible layout", TYPE_MSM_SMMU);
+        return;
+    }
+    s->regs = g_malloc0(size);
+    s->num_regs = size / 4;
+    memory_region_init_io(&s->iomem, OBJECT(dev), &smmu_ops, s, TYPE_MSM_SMMU,
+                          size);
+    sysbus_init_mmio(SYS_BUS_DEVICE(dev), &s->iomem);
+}
+
+static void smmu_init(Object *obj)
+{
+    sysbus_init_irq(SYS_BUS_DEVICE(obj), &MSM_SMMU(obj)->context_irq);
+}
+
+static void smmu_finalize(Object *obj)
+{
+    g_free(MSM_SMMU(obj)->regs);
+}
+
+static const Property smmu_properties[] = {
+    DEFINE_PROP_UINT32("bank-offset", MsmSmmuState, bank_offset, 0x20000),
+    DEFINE_PROP_UINT32("num-banks", MsmSmmuState, num_banks, 32),
+};
+
+static const VMStateDescription vmstate_smmu = {
+    .name = TYPE_MSM_SMMU,
+    .version_id = 1,
+    .minimum_version_id = 1,
+    .fields = (const VMStateField[]) {
+        VMSTATE_UINT32_EQUAL(num_regs, MsmSmmuState),
+        VMSTATE_VARRAY_UINT32(regs, MsmSmmuState, num_regs, 1,
+                              vmstate_info_uint32, uint32_t),
+        VMSTATE_END_OF_LIST()
+    }
+};
+
+static void smmu_class_init(ObjectClass *klass, const void *data)
+{
+    DeviceClass *dc = DEVICE_CLASS(klass);
+    ResettableClass *rc = RESETTABLE_CLASS(klass);
+
+    dc->desc = "Qualcomm SMMU";
+    dc->realize = smmu_realize;
+    dc->vmsd = &vmstate_smmu;
+    device_class_set_props(dc, smmu_properties);
+    rc->phases.hold = smmu_reset_hold;
+}
+
+static void smmu_stream_class_init(ObjectClass *klass, const void *data)
+{
+    IOMMU_MEMORY_REGION_CLASS(klass)->translate = smmu_translate;
+}
+
+static const TypeInfo smmu_types[] = {
+    {
+        .name = TYPE_MSM_SMMU,
+        .parent = TYPE_SYS_BUS_DEVICE,
+        .instance_size = sizeof(MsmSmmuState),
+        .instance_init = smmu_init,
+        .instance_finalize = smmu_finalize,
+        .class_init = smmu_class_init,
+    },
+    {
+        .name = TYPE_MSM_SMMU_STREAM,
+        .parent = TYPE_IOMMU_MEMORY_REGION,
+        .class_init = smmu_stream_class_init,
+    },
+};
+
+DEFINE_TYPES(smmu_types)

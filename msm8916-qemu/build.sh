@@ -1,0 +1,116 @@
+#!/bin/bash
+# Usage (in WSL/Linux): ./build.sh [qemu-source-dir]
+# Fetches the pinned QEMU commit if needed, adds the MSM8916 files and builds.
+set -euo pipefail
+here=$(cd "$(dirname "$0")" && pwd)
+src=${1:-$HOME/msm8916-qemu/qemu}
+build=${BUILD:-build}     # Directory below the source
+commit=096b0687e608d8b29fb16768af27c46bb4a44da1
+
+if [ ! -d "$src/.git" ]; then
+    git init -q "$src"
+    git -C "$src" fetch -q --depth 1 https://gitlab.com/qemu-project/qemu.git "$commit"
+    git -C "$src" checkout -q FETCH_HEAD
+fi
+cd "$src"
+
+for f in $(cd "$here/overlay" && find . -type f); do
+    # Only touch changed files, so ninja does not rebuild everything
+    cmp -s "$here/overlay/$f" "$f" || install -D -m 644 "$here/overlay/$f" "$f"
+done
+
+# Changes to QEMU's own files: apply all of them to the original files elsewhere
+# and copy what differs, so an older set of changes in the source is replaced
+patched=$(mktemp -d)
+trap 'rm -rf "$patched"' EXIT
+files=$(sed -n 's,^+++ b/,,p' "$here"/patches/*.patch | sort -u)
+git archive HEAD -- $files | tar -x -C "$patched"
+for p in "$here"/patches/*.patch; do
+    (cd "$patched" && GIT_CEILING_DIRECTORIES=$(dirname "$patched") git apply "$p")
+done
+for f in $files; do
+    cmp -s "$patched/$f" "$f" || install -m 644 "$patched/$f" "$f"
+done
+
+# Start from pristine build files, so this script alone decides the lists
+git checkout -q hw/*/Kconfig hw/*/meson.build
+rm -f hw/arm/dragonboard410c.c
+
+add() { # file marker text
+    grep -q "$2" "$1" || printf '%s\n' "$3" >> "$1"
+}
+add hw/arm/Kconfig 'config MSM8916' '
+config MSM8916
+    bool
+    select ARM_GIC
+    select ARM_V7M
+    select HEX_QTIMER
+    select MSM8916_GCC
+    select MSM8916_MPM
+    select MSM8916_TLMM
+    select MSM_SDHCI
+    select MSM8916_REGS
+    select MSM8916_RPM
+    select MSM_CE
+    select MSM_CI_UDC
+    select MSM_QUP_I2C
+    select MSM_MDSS
+    select MSM_A3XX
+    select QCOM_BAM
+    select MSM_SMMU
+    select MSM_SPMI
+    select MSM_UARTDM
+    select UNIMP
+
+config MSM8916_BOARDS
+    bool
+    default y
+    depends on TCG && AARCH64
+    select MSM8916
+    select FT6436
+    select IDLE_SKIPPER
+    select SMB1360
+    select WT88047_SENSORS'
+device() { # directory symbol sources [selected symbols]
+    add "$1/Kconfig" "config $2\$" "
+config $2
+    bool$(printf '\n    select %s' LIVE_PROPERTY ${4:-})"
+    add "$1/meson.build" "CONFIG_$2'" \
+        "system_ss.add(when: 'CONFIG_$2', if_true: files($3))"
+}
+device hw/char MSM_UARTDM "'msm_uartdm.c'"
+device hw/display MSM_MDSS "'msm_mdss.c', 'msm_dsi_panel.c'"
+device hw/display MSM_A3XX "'msm_a3xx.c', 'msm_a3xx_draw.c', 'msm_a3xx_shader.c', 'msm_a3xx_texture.c'"
+device hw/dma QCOM_BAM "'qcom_bam.c'"
+device hw/i2c MSM_QUP_I2C "'msm_qup_i2c.c'" I2C
+device hw/input FT6436 "'ft6436.c'" I2C
+add hw/misc/Kconfig 'config LIVE_PROPERTY' '
+config LIVE_PROPERTY
+    bool'
+add hw/misc/meson.build CONFIG_LIVE_PROPERTY \
+    "system_ss.add(when: 'CONFIG_LIVE_PROPERTY', if_true: files('live_property.c'))"
+device hw/misc IDLE_SKIPPER "'idle_skipper.c'"
+device hw/misc SMB1360 "'smb1360.c'" I2C
+device hw/misc WT88047_SENSORS "'wt88047_sensors.c'" I2C
+device hw/misc MSM8916_REGS "'msm8916_regs.c'"
+device hw/misc MSM8916_RPM "'msm8916_rpm.c'"
+device hw/misc MSM_CE "'msm_ce.c'"
+device hw/gpio MSM8916_TLMM "'msm8916_tlmm.c'"
+device hw/misc MSM8916_GCC "'msm8916_gcc.c'"
+device hw/misc MSM8916_MPM "'msm8916_mpm.c'"
+device hw/misc MSM_SMMU "'msm_smmu.c'"
+device hw/misc MSM_SPMI "'msm_spmi_arb.c', 'pm8916.c'"
+device hw/usb MSM_CI_UDC "'msm_ci_udc.c'"
+device hw/sd MSM_SDHCI "'msm_sdhci.c'" SDHCI
+# arm_common_ss is consumed at the end of this file, so insert before that
+grep -q CONFIG_MSM8916 hw/arm/meson.build || sed -i \
+    "/CONFIG_FSL_IMX8MM_EVK/a arm_common_ss.add(when: 'CONFIG_MSM8916', if_true: files('msm8916.c'))\narm_common_ss.add(when: 'CONFIG_MSM8916_BOARDS', if_true: files('msm8916_boards.c'))" \
+    hw/arm/meson.build
+
+# Optimised for this computer: the phone is slow enough as it is
+mkdir -p "$build" && cd "$build"
+[ -f build.ninja ] || ../configure --target-list=aarch64-softmmu --disable-docs \
+    --disable-gtk --disable-sdl --disable-vnc --disable-werror \
+    --disable-qom-cast-debug --enable-lto --extra-cflags=-march=native \
+    -Doptimization=3
+ninja -j "${JOBS:-$(( $(nproc) * 3 / 4 ))}" qemu-system-aarch64 qemu-img

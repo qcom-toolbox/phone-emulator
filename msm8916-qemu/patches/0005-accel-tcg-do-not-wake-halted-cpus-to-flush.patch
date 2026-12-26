@@ -1,0 +1,176 @@
+Each TLB maintenance instruction which is broadcast woke every CPU, even the
+halted ones and those of another cluster, like the Cortex-M3 of a phone's
+power manager. Android invalidates pages all the time, so its idle cores kept
+waking up. Leave the flush in the queue of a halted CPU, which processes it
+before it executes guest code again, and leave other clusters alone.
+
+diff --git a/accel/tcg/cputlb.c b/accel/tcg/cputlb.c
+index 8f5f834..061bf88 100644
+--- a/accel/tcg/cputlb.c
++++ b/accel/tcg/cputlb.c
+@@ -53,6 +53,7 @@
+ #endif
+ #include "tcg/tcg-ldst.h"
+ #include "backend-ldst.h"
++#include "tcg-accel-ops.h"
+ 
+ 
+ #ifdef CONFIG_DEBUG_TCG
+@@ -326,6 +327,35 @@ void tlb_destroy(CPUState *cpu)
+     }
+ }
+ 
++/*
++ * CPUs of another cluster have their own address space and translations.
++ * Without clusters all CPUs have the same index.
++ */
++static bool flush_reaches(CPUState *src, CPUState *dst)
++{
++    return dst != src && dst->cluster_index == src->cluster_index;
++}
++
++/*
++ * A CPU always processes its queue before it executes guest code again, so
++ * one which is halted need not wake up for a flush. Requesting an exit
++ * covers the case that it is just about to resume. Wake it now and then, to
++ * bound the length of its queue.
++ */
++#define MAX_UNKICKED_FLUSHES 1024
++
++static void flush_on_cpu(CPUState *dst, run_on_cpu_func fn, run_on_cpu_data d)
++{
++    async_run_on_cpu_unkicked(dst, fn, d);
++    if (qatomic_read(&dst->halted) &&
++        qatomic_fetch_inc(&dst->unkicked_work) % MAX_UNKICKED_FLUSHES !=
++        MAX_UNKICKED_FLUSHES - 1) {
++        tcg_kick_vcpu_thread(dst);
++    } else {
++        cpu_exit(dst);
++    }
++}
++
+ /* flush_all_helper: run fn across all cpus
+  *
+  * If the wait flag is set then the src cpu's helper will be queued as
+@@ -339,8 +369,8 @@ static void flush_all_helper(CPUState *src, run_on_cpu_func fn,
+     CPUState *cpu;
+ 
+     CPU_FOREACH(cpu) {
+-        if (cpu != src) {
+-            async_run_on_cpu(cpu, fn, d);
++        if (flush_reaches(src, cpu)) {
++            flush_on_cpu(cpu, fn, d);
+         }
+     }
+ }
+@@ -609,12 +639,12 @@ void tlb_flush_page_by_mmuidx_all_cpus_synced(CPUState *src_cpu,
+ 
+         /* Allocate a separate data block for each destination cpu.  */
+         CPU_FOREACH(dst_cpu) {
+-            if (dst_cpu != src_cpu) {
++            if (flush_reaches(src_cpu, dst_cpu)) {
+                 d = g_new(TLBFlushPageByMMUIdxData, 1);
+                 d->addr = addr;
+                 d->idxmap = idxmap;
+-                async_run_on_cpu(dst_cpu, tlb_flush_page_by_mmuidx_async_2,
+-                                 RUN_ON_CPU_HOST_PTR(d));
++                flush_on_cpu(dst_cpu, tlb_flush_page_by_mmuidx_async_2,
++                             RUN_ON_CPU_HOST_PTR(d));
+             }
+         }
+ 
+@@ -797,10 +827,10 @@ void tlb_flush_range_by_mmuidx_all_cpus_synced(CPUState *src_cpu,
+ 
+     /* Allocate a separate data block for each destination cpu.  */
+     CPU_FOREACH(dst_cpu) {
+-        if (dst_cpu != src_cpu) {
++        if (flush_reaches(src_cpu, dst_cpu)) {
+             p = g_memdup(&d, sizeof(d));
+-            async_run_on_cpu(dst_cpu, tlb_flush_range_by_mmuidx_async_1,
+-                             RUN_ON_CPU_HOST_PTR(p));
++            flush_on_cpu(dst_cpu, tlb_flush_range_by_mmuidx_async_1,
++                         RUN_ON_CPU_HOST_PTR(p));
+         }
+     }
+ 
+diff --git a/cpu-common.c b/cpu-common.c
+index adb76b3..1a9b47c 100644
+--- a/cpu-common.c
++++ b/cpu-common.c
+@@ -130,12 +130,17 @@ struct qemu_work_item {
+     bool free, exclusive, done;
+ };
+ 
+-static void queue_work_on_cpu(CPUState *cpu, struct qemu_work_item *wi)
++static void queue_work_unkicked(CPUState *cpu, struct qemu_work_item *wi)
+ {
+     qemu_mutex_lock(&cpu->work_mutex);
+     QSIMPLEQ_INSERT_TAIL(&cpu->work_list, wi, node);
+     wi->done = false;
+     qemu_mutex_unlock(&cpu->work_mutex);
++}
++
++static void queue_work_on_cpu(CPUState *cpu, struct qemu_work_item *wi)
++{
++    queue_work_unkicked(cpu, wi);
+ 
+     /* exit the inner loop and reach qemu_process_cpu_events_common().  */
+     cpu_exit(cpu);
+@@ -178,6 +183,19 @@ void async_run_on_cpu(CPUState *cpu, run_on_cpu_func func, run_on_cpu_data data)
+     queue_work_on_cpu(cpu, wi);
+ }
+ 
++void async_run_on_cpu_unkicked(CPUState *cpu, run_on_cpu_func func,
++                               run_on_cpu_data data)
++{
++    struct qemu_work_item *wi;
++
++    wi = g_new0(struct qemu_work_item, 1);
++    wi->func = func;
++    wi->data = data;
++    wi->free = true;
++
++    queue_work_unkicked(cpu, wi);
++}
++
+ /* Wait for pending exclusive operations to complete.  The CPU list lock
+    must be held.  */
+ static inline void exclusive_idle(void)
+diff --git a/include/hw/core/cpu.h b/include/hw/core/cpu.h
+index 5b7c330..f7a2d24 100644
+--- a/include/hw/core/cpu.h
++++ b/include/hw/core/cpu.h
+@@ -467,6 +467,7 @@ struct qemu_work_item;
+  * @kvm_fd: vCPU file descriptor for KVM.
+  * @work_mutex: Lock to prevent multiple access to @work_list.
+  * @work_list: List of pending asynchronous work.
++ * @unkicked_work: Counts work for which the CPU was not woken up.
+  * @plugin_state: per-CPU plugin state
+  * @ignore_memory_transaction_failures: Cached copy of the MachineState
+  *    flag of the same name: allows the board to suppress calling of the
+@@ -523,6 +524,7 @@ struct CPUState {
+ 
+     QemuMutex work_mutex;
+     QSIMPLEQ_HEAD(, qemu_work_item) work_list;
++    unsigned int unkicked_work;
+ 
+     struct CPUAddressSpace *cpu_ases;
+     AddressSpace *as;
+@@ -968,6 +970,17 @@ void run_on_cpu(CPUState *cpu, run_on_cpu_func func, run_on_cpu_data data);
+  */
+ void async_run_on_cpu(CPUState *cpu, run_on_cpu_func func, run_on_cpu_data data);
+ 
++/**
++ * async_run_on_cpu_unkicked:
++ * @cpu: The vCPU to run on.
++ * @func: The function to be executed.
++ * @data: Data to pass to the function.
++ *
++ * Like async_run_on_cpu, but leaves it to the caller to make @cpu notice.
++ */
++void async_run_on_cpu_unkicked(CPUState *cpu, run_on_cpu_func func,
++                               run_on_cpu_data data);
++
+ /**
+  * async_safe_run_on_cpu:
+  * @cpu: The vCPU to run on.

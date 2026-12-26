@@ -1,0 +1,30 @@
+target/arm: restore CPACR and HCPTR as they were saved
+
+Migration reads and writes these registers through the functions that
+apply the restrictions of NSACR. While loading, NSACR still has its reset
+value, so with a 32-bit EL3 the saved values are thrown away, and the
+first floating-point instruction afterwards traps to EL2. Use the plain
+values instead.
+
+--- a/target/arm/helper.c
++++ b/target/arm/helper.c
+@@ -852,7 +852,8 @@
+       .vhe_redir_to_el01 = ENCODE_AA64_CP_REG(3, 5, 1, 0, 2),
+       .nv2_redirect_offset = 0x100 | NV2_REDIR_NV1,
+       .access = PL1_RW, .fieldoffset = offsetof(CPUARMState, cp15.cpacr_el1),
+-      .resetfn = cpacr_reset, .writefn = cpacr_write, .readfn = cpacr_read },
++      .resetfn = cpacr_reset, .writefn = cpacr_write, .readfn = cpacr_read,
++      .raw_writefn = raw_write, .raw_readfn = raw_read },
+ };
+ 
+ /*
+@@ -4356,7 +4357,8 @@
+       .opc0 = 3, .opc1 = 4, .crn = 1, .crm = 1, .opc2 = 2,
+       .access = PL2_RW, .accessfn = cptr_access, .resetvalue = 0,
+       .fieldoffset = offsetof(CPUARMState, cp15.cptr_el[2]),
+-      .readfn = cptr_el2_read, .writefn = cptr_el2_write },
++      .readfn = cptr_el2_read, .writefn = cptr_el2_write,
++      .raw_readfn = raw_read, .raw_writefn = raw_write },
+     { .name = "MAIR_EL2", .state = ARM_CP_STATE_BOTH,
+       .opc0 = 3, .opc1 = 4, .crn = 10, .crm = 2, .opc2 = 0,
+       .access = PL2_RW, .fieldoffset = offsetof(CPUARMState, cp15.mair_el[2]),

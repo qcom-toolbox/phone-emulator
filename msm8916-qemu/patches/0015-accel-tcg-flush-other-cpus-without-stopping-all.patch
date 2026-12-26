@@ -1,0 +1,169 @@
+accel/tcg: flush the TLBs of other CPUs without stopping all of them
+
+An invalidation for all CPUs ran as exclusive work: nobody could execute until
+everybody had stopped and the flush was done. While Android starts its
+applications, the CPUs spent 40% of their time in that. The architecture only
+asks that no CPU still uses the old translation once the instruction is
+complete. So wait until those which have to flush have left the code that they
+are executing. They flush before they continue.
+
+--- a/accel/tcg/cputlb.c
++++ b/accel/tcg/cputlb.c
+@@ -357,10 +357,8 @@ static void flush_on_cpu(CPUState *dst,
+ 
+ /* flush_all_helper: run fn across all cpus
+  *
+- * If the wait flag is set then the src cpu's helper will be queued as
+- * "safe" work and the loop exited creating a synchronisation point
+- * where all queued work will be finished before execution starts
+- * again.
++ * The src cpu's own flush is queued so that it waits for the others: they
++ * have left the code they execute by then, and flush before they go on.
+  */
+ static void flush_all_helper(CPUState *src, run_on_cpu_func fn,
+                              run_on_cpu_data d)
+@@ -429,7 +427,7 @@ void tlb_flush_by_mmuidx_all_cpus_synced
+     const run_on_cpu_func fn = tlb_flush_by_mmuidx_async_work;
+ 
+     flush_all_helper(src_cpu, fn, RUN_ON_CPU_HOST_INT(idxmap));
+-    async_safe_run_on_cpu(src_cpu, fn, RUN_ON_CPU_HOST_INT(idxmap));
++    async_run_on_cpu_after_others(src_cpu, fn, RUN_ON_CPU_HOST_INT(idxmap));
+ }
+ 
+ void tlb_flush_all_cpus_synced(CPUState *src_cpu)
+@@ -705,8 +703,9 @@ void tlb_flush_page_by_mmuidx_all_cpus_s
+     if (idxmap < TARGET_PAGE_SIZE) {
+         flush_all_helper(src_cpu, tlb_flush_page_by_mmuidx_async_1,
+                          RUN_ON_CPU_TARGET_PTR(addr | idxmap));
+-        async_safe_run_on_cpu(src_cpu, tlb_flush_page_by_mmuidx_async_1,
+-                              RUN_ON_CPU_TARGET_PTR(addr | idxmap));
++        async_run_on_cpu_after_others(src_cpu,
++                                      tlb_flush_page_by_mmuidx_async_1,
++                                      RUN_ON_CPU_TARGET_PTR(addr | idxmap));
+     } else {
+         CPUState *dst_cpu;
+         TLBFlushPageByMMUIdxData *d;
+@@ -725,8 +724,9 @@ void tlb_flush_page_by_mmuidx_all_cpus_s
+         d = g_new(TLBFlushPageByMMUIdxData, 1);
+         d->addr = addr;
+         d->idxmap = idxmap;
+-        async_safe_run_on_cpu(src_cpu, tlb_flush_page_by_mmuidx_async_2,
+-                              RUN_ON_CPU_HOST_PTR(d));
++        async_run_on_cpu_after_others(src_cpu,
++                                      tlb_flush_page_by_mmuidx_async_2,
++                                      RUN_ON_CPU_HOST_PTR(d));
+     }
+ }
+ 
+@@ -908,8 +908,8 @@ void tlb_flush_range_by_mmuidx_all_cpus_
+     }
+ 
+     p = g_memdup(&d, sizeof(d));
+-    async_safe_run_on_cpu(src_cpu, tlb_flush_range_by_mmuidx_async_1,
+-                          RUN_ON_CPU_HOST_PTR(p));
++    async_run_on_cpu_after_others(src_cpu, tlb_flush_range_by_mmuidx_async_1,
++                                  RUN_ON_CPU_HOST_PTR(p));
+ }
+ 
+ void tlb_flush_page_bits_by_mmuidx_all_cpus_synced(CPUState *src_cpu,
+--- a/cpu-common.c
++++ b/cpu-common.c
+@@ -127,7 +127,7 @@ struct qemu_work_item {
+     QSIMPLEQ_ENTRY(qemu_work_item) node;
+     run_on_cpu_func func;
+     run_on_cpu_data data;
+-    bool free, exclusive, done;
++    bool free, exclusive, after_others, done;
+ };
+ 
+ static void queue_work_unkicked(CPUState *cpu, struct qemu_work_item *wi)
+@@ -356,6 +356,53 @@ void async_safe_run_on_cpu(CPUState *cpu
+     queue_work_on_cpu(cpu, wi);
+ }
+ 
++void async_run_on_cpu_after_others(CPUState *cpu, run_on_cpu_func func,
++                                   run_on_cpu_data data)
++{
++    struct qemu_work_item *wi;
++
++    wi = g_new0(struct qemu_work_item, 1);
++    wi->func = func;
++    wi->data = data;
++    wi->free = true;
++    wi->after_others = true;
++
++    queue_work_on_cpu(cpu, wi);
++}
++
++/* A translation block ends within a microsecond; a device can take longer */
++#define MAX_SPINS 2000
++
++/*
++ * Wait until no cpu executes guest code that has work in its queue from
++ * before this call. Called without the BQL, from outside cpu_exec.
++ *
++ * Whoever queued the work requested an exit after it. A cpu which is not
++ * running sees that request before its first instruction, because
++ * cpu_exec_start has a barrier between setting cpu->running and reading it.
++ * A queue which is empty was emptied outside of cpu_exec.
++ */
++static void wait_for_others(CPUState *self)
++{
++    CPUState *cpu;
++    int spins = 0;
++
++    /* Request the exits before reading cpu->running.  */
++    smp_mb();
++    CPU_FOREACH(cpu) {
++        while (cpu != self && qatomic_load_acquire(&cpu->running) &&
++               qatomic_load_acquire(&cpu->work_list.sqh_first)) {
++            if (++spins > MAX_SPINS) {
++                /* Sleep instead */
++                start_exclusive();
++                end_exclusive();
++                return;
++            }
++            cpu_relax();
++        }
++    }
++}
++
+ void free_queued_cpu_work(CPUState *cpu)
+ {
+     while (!QSIMPLEQ_EMPTY(&cpu->work_list)) {
+@@ -392,6 +439,12 @@ void process_queued_cpu_work(CPUState *c
+             wi->func(cpu, wi->data);
+             end_exclusive();
+             bql_lock();
++        } else if (wi->after_others) {
++            /* The others may need the BQL to get out of cpu_exec */
++            bql_unlock();
++            wait_for_others(cpu);
++            wi->func(cpu, wi->data);
++            bql_lock();
+         } else {
+             wi->func(cpu, wi->data);
+         }
+--- a/include/hw/core/cpu.h
++++ b/include/hw/core/cpu.h
+@@ -1004,6 +1004,20 @@ void async_run_on_cpu_unkicked(CPUState
+ void async_safe_run_on_cpu(CPUState *cpu, run_on_cpu_func func, run_on_cpu_data data);
+ 
+ /**
++ * async_run_on_cpu_after_others:
++ * @cpu: The vCPU to run on, usually the current one.
++ * @func: The function to be executed.
++ * @data: Data to pass to the function.
++ *
++ * Schedules the function @func for execution on the vCPU @cpu asynchronously,
++ * once every other vCPU that has work queued has stopped executing guest code.
++ * They finish that work before they continue, but need not have done it yet.
++ * Unlike async_safe_run_on_cpu(), this stops no vCPU without work.
++ */
++void async_run_on_cpu_after_others(CPUState *cpu, run_on_cpu_func func,
++                                   run_on_cpu_data data);
++
++/**
+  * cpu_in_exclusive_context()
+  * @cpu: The vCPU to check
+  *

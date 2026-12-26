@@ -1,0 +1,90 @@
+target/arm: make masking interrupts in AArch32 cheap
+
+Kernels do this around every lock. Each time the state that selects
+translated code was computed anew, twice for an MSR, and the CPU went back to
+the main loop. In a busy phone this took a sixth of the CPUs' time.
+
+- Compute that state only if a bit that it can depend on has changed.
+- Go to the main loop only if an interrupt is pending; the next block does
+  this when icount_decr is negative. Otherwise look up the next block.
+- Go on in the same block after CPSID, and after writes of the SPSR or of
+  the condition flags, which change nothing that the block depends on.
+
+--- a/target/arm/helper.c
++++ b/target/arm/helper.c
+@@ -8531,7 +8531,8 @@
+ {
+     uint32_t changed_daif;
+     bool rebuild_hflags = (write_type != CPSRWriteRaw) &&
+-        (mask & (CPSR_M | CPSR_E | CPSR_IL));
++        (mask & (CPSR_M | CPSR_E | CPSR_IL | CPSR_PAN));
++    uint32_t old_cpsr = env->uncached_cpsr;
+ 
+     if (mask & CPSR_NZCV) {
+         env->ZF = (~val) & CPSR_Z;
+@@ -8659,7 +8660,9 @@
+     }
+     mask &= ~CACHED_CPSR_BITS;
+     env->uncached_cpsr = (env->uncached_cpsr & ~mask) | (val & mask);
+-    if (tcg_enabled() && rebuild_hflags) {
++    /* The masks for interrupts are not here, and hflags ignore them.  */
++    if (tcg_enabled() && (write_type == CPSRWriteByInstr ?
++                          env->uncached_cpsr != old_cpsr : rebuild_hflags)) {
+         arm_rebuild_hflags(env);
+     }
+ }
+--- a/target/arm/tcg/op_helper.c
++++ b/target/arm/tcg/op_helper.c
+@@ -796,9 +796,17 @@
+ 
+ void HELPER(cpsr_write)(CPUARMState *env, uint32_t val, uint32_t mask)
+ {
++    CPUState *cs = env_cpu(env);
++
+     cpsr_write(env, val, mask, CPSRWriteByInstr);
+-    /* TODO: Not all cpsr bits are relevant to hflags.  */
+-    arm_rebuild_hflags(env);
++
++    /*
++     * An interrupt may be allowed now. The next block then goes to the main
++     * loop. If it arrives only after this check, its sender sees to that.
++     */
++    if (cpu_test_interrupt(cs, ~0)) {
++        qatomic_set(&cs->neg.icount_decr.u16.high, -1);
++    }
+ }
+ 
+ /* Write the CPSR for a 32-bit exception return */
+--- a/target/arm/tcg/translate.c
++++ b/target/arm/tcg/translate.c
+@@ -1471,8 +1471,10 @@
+         store_cpu_field(tmp, spsr);
+     } else {
+         gen_set_cpsr(t0, mask);
++        if (mask & ~(CPSR_NZCV | CPSR_Q | CPSR_GE)) {
++            s->base.is_jmp = DISAS_UPDATE_NOCHAIN;
++        }
+     }
+-    gen_lookup_tb(s);
+     return 0;
+ }
+ 
+@@ -1480,6 +1482,18 @@
+ static int gen_set_psr_im(DisasContext *s, uint32_t mask, int spsr, uint32_t val)
+ {
+     TCGv_i32 tmp;
++
++    /* Only masking, which a CPU before v8 may have to ignore.  */
++    if (!spsr && !(mask & ~CPSR_AIF) && !(mask & ~val) &&
++        arm_dc_feature(s, ARM_FEATURE_V8)) {
++        TCGv_i64 daif = tcg_temp_new_i64();
++
++        tcg_gen_ld_i64(daif, tcg_env, offsetof(CPUARMState, daif));
++        tcg_gen_ori_i64(daif, daif, mask);
++        tcg_gen_st_i64(daif, tcg_env, offsetof(CPUARMState, daif));
++        return 0;
++    }
++
+     tmp = tcg_temp_new_i32();
+     tcg_gen_movi_i32(tmp, val);
+     return gen_set_psr(s, mask, spsr, tmp);

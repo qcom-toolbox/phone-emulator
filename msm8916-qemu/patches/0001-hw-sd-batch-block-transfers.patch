@@ -1,0 +1,178 @@
+diff --git a/hw/sd/sd.c b/hw/sd/sd.c
+index 442a749..d9f2458 100644
+--- a/hw/sd/sd.c
++++ b/hw/sd/sd.c
+@@ -192,6 +192,12 @@ struct SDState {
+     bool expecting_acmd;
+     uint32_t blk_written;
+ 
++    /* Multi-block transfers reach the host in batches, not per block */
++    uint8_t *batch;
++    uint64_t batch_addr;
++    uint32_t batch_len;
++    bool batch_dirty;
++
+     uint64_t data_start;
+     uint32_t data_offset;
+     size_t data_size;
+@@ -911,6 +917,20 @@ static inline uint64_t sd_addr_to_wpnum(uint64_t addr)
+     return addr >> (HWBLOCK_SHIFT + SECTOR_SHIFT + WPGROUP_SHIFT);
+ }
+ 
++#define SD_BATCH_SIZE   (128 * KiB)
++
++/* Write out collected blocks, or forget blocks read in advance */
++static void sd_batch_end(SDState *sd)
++{
++    if (sd->batch_dirty && sd->batch_len &&
++        (!sd->blk || blk_pwrite(sd->blk, sd->batch_addr, sd->batch_len,
++                                sd->batch, 0) < 0)) {
++        fprintf(stderr, "sd_blk_write: write error on host side\n");
++    }
++    sd->batch_len = 0;
++    sd->batch_dirty = false;
++}
++
+ static void sd_reset(DeviceState *dev)
+ {
+     SDState *sd = SDMMC_COMMON(dev);
+@@ -919,6 +939,7 @@ static void sd_reset(DeviceState *dev)
+     uint64_t sect;
+ 
+     trace_sdcard_reset();
++    sd_batch_end(sd);
+     if (sd->blk) {
+         blk_get_geometry(sd->blk, &sect);
+     } else {
+@@ -1088,10 +1109,17 @@ static int sd_vmstate_post_load(void *opaque, int version_id)
+     return 0;
+ }
+ 
++static int sd_vmstate_pre_save(void *opaque)
++{
++    sd_batch_end(opaque);
++    return 0;
++}
++
+ static const VMStateDescription sd_vmstate = {
+     .name = "sd-card",
+     .version_id = 2,
+     .minimum_version_id = 2,
++    .pre_save = sd_vmstate_pre_save,
+     .pre_load = sd_vmstate_pre_load,
+     .post_load = sd_vmstate_post_load,
+     .fields = (const VMStateField[]) {
+@@ -1132,6 +1160,31 @@ static const VMStateDescription sd_vmstate = {
+ static void sd_blk_read(SDState *sd, uint64_t addr, uint32_t len)
+ {
+     trace_sdcard_read_block(addr, len);
++    if (sd->current_cmd == 18 && sd->blk) {
++        uint64_t host = addr + sd_part_offset(sd);
++
++        if (sd->batch_dirty || host < sd->batch_addr ||
++            host + len > sd->batch_addr + sd->batch_len) {
++            uint64_t ahead = SD_BATCH_SIZE;
++
++            sd_batch_end(sd);
++            if (sd->multi_blk_cnt) {
++                ahead = MIN(ahead, (uint64_t)sd->multi_blk_cnt * len);
++            }
++            /* The boot partitions are smaller than the user area */
++            ahead = MIN(ahead, blk_getlength(sd->blk) - host);
++            if (ahead >= len &&
++                blk_pread(sd->blk, host, ahead, sd->batch, 0) >= 0) {
++                sd->batch_addr = host;
++                sd->batch_len = ahead;
++            }
++        }
++        if (sd->batch_len) {
++            memcpy(sd->data, sd->batch + (host - sd->batch_addr), len);
++            return;
++        }
++    }
++    sd_batch_end(sd);
+     addr += sd_part_offset(sd);
+     if (!sd->blk || blk_pread(sd->blk, addr, len, sd->data, 0) < 0) {
+         fprintf(stderr, "sd_blk_read: read error on host side\n");
+@@ -1142,9 +1195,14 @@ static void sd_blk_write(SDState *sd, uint64_t addr, uint32_t len)
+ {
+     trace_sdcard_write_block(addr, len);
+     addr += sd_part_offset(sd);
+-    if (!sd->blk || blk_pwrite(sd->blk, addr, len, sd->data, 0) < 0) {
+-        fprintf(stderr, "sd_blk_write: write error on host side\n");
++    if (!sd->batch_dirty || addr != sd->batch_addr + sd->batch_len ||
++        sd->batch_len + len > SD_BATCH_SIZE) {
++        sd_batch_end(sd);
++        sd->batch_addr = addr;
++        sd->batch_dirty = true;
+     }
++    memcpy(sd->batch + sd->batch_len, sd->data, len);
++    sd->batch_len += len;
+ }
+ 
+ static bool rpmb_calc_hmac(SDState *sd, const RPMBDataFrame *frame,
+@@ -1368,6 +1426,28 @@ static void sd_erase(SDState *sd)
+     sd->erase_end = INVALID_ADDRESS;
+     sd->csd[14] |= 0x40;
+ 
++    if (!sdsc) {
++        uint64_t len = MIN(erase_end + erase_len, sd->size) - erase_start;
++
++        sd_batch_end(sd);
++        if (erase_end < erase_start) {
++            sd->card_status |= ERASE_PARAM;
++        } else if (sd_is_emmc(sd)) {
++            /* ERASED_MEM_CONT in EXT_CSD promises zeroes */
++            blk_pwrite_zeroes(sd->blk, erase_start + sd_part_offset(sd), len,
++                              BDRV_REQ_MAY_UNMAP);
++        } else {
++            g_autofree uint8_t *ones = g_malloc(MiB);
++
++            memset(ones, 0xff, MiB);
++            for (uint64_t done = 0; done < len; done += MiB) {
++                blk_pwrite(sd->blk, erase_start + done, MIN(len - done, MiB),
++                           ones, 0);
++            }
++        }
++        return;
++    }
++
+     memset(sd->data, 0xff, erase_len);
+     for (erase_addr = erase_start; erase_addr <= erase_end;
+          erase_addr += erase_len) {
+@@ -2518,6 +2598,8 @@ static size_t sd_do_command(SDState *sd, SDRequest *req,
+         return 0;
+     }
+ 
++    sd_batch_end(sd);
++
+     if (sd->state == sd_inactive_state) {
+         rtype = sd_illegal;
+         goto send_response;
+@@ -2831,6 +2913,10 @@ static size_t sd_write_data(SDState *sd, const void *buf, size_t length)
+         break;
+     }
+ 
++    if (sd->state != sd_receivingdata_state) {
++        sd_batch_end(sd);
++    }
++
+     return length;
+ }
+ 
+@@ -3095,6 +3181,7 @@ static void sd_instance_init(Object *obj)
+     sd->proto = sc->proto;
+     sd->last_cmd_name = "UNSET";
+     sd->ocr_power_timer = timer_new_ns(QEMU_CLOCK_VIRTUAL, sd_ocr_powerup, sd);
++    sd->batch = g_malloc(SD_BATCH_SIZE);
+ }
+ 
+ static void sd_instance_finalize(Object *obj)
+@@ -3102,6 +3189,7 @@ static void sd_instance_finalize(Object *obj)
+     SDState *sd = SDMMC_COMMON(obj);
+ 
+     timer_free(sd->ocr_power_timer);
++    g_free(sd->batch);
+ }
+ 
+ static void sd_blk_size_error(SDState *sd, int64_t blk_size,

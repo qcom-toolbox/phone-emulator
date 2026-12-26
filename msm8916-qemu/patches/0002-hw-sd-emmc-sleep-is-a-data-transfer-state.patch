@@ -1,0 +1,13 @@
+An eMMC in the sleep state is still selected by its address: CMD7 or any
+other command sent to it must be judged, not abort the emulator.
+
+diff --git a/hw/sd/sd.c b/hw/sd/sd.c
+--- a/hw/sd/sd.c
++++ b/hw/sd/sd.c
+@@ -365,5 +365,6 @@ static enum SDCardModes sd_mode(SDState *sd)
+     case sd_receivingdata_state:
+     case sd_programming_state:
+     case sd_disconnect_state:
++    case sd_sleep_state:
+         return sd_data_transfer_mode;
+     default:

@@ -1,0 +1,242 @@
+<!DOCTYPE html>
+<html lang="fr">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Xiaomi Redmi 2 – émulateur</title>
+<style>
+:root { --h: min(calc(100vh - 32px), 1180px); --u: calc(var(--h) / 1000); }
+* { box-sizing: border-box; }
+body { margin: 0; min-height: 100vh; display: flex; flex-wrap: wrap;
+  align-items: center; justify-content: center; gap: 48px; padding: 16px;
+  background: #e4e6e9; color: #22262b;
+  font: 15px/1.5 system-ui, "Segoe UI", sans-serif; }
+/* The phone: 134 x 67.2 mm, its display 4.7 inches */
+#phone { position: relative; height: var(--h); width: calc(501 * var(--u));
+  border-radius: calc(42 * var(--u)); background: #17181a;
+  border: calc(5 * var(--u)) solid #34373b;
+  box-shadow: 0 calc(18 * var(--u)) calc(50 * var(--u)) #0005;
+  user-select: none; -webkit-user-select: none; }
+#speaker { position: absolute; top: calc(45 * var(--u)); left: 50%;
+  width: calc(74 * var(--u)); height: calc(8 * var(--u));
+  transform: translateX(-50%); border-radius: 9px; background: #050506;
+  box-shadow: inset 0 0 0 1px #3a3d41; }
+#camera { position: absolute; top: calc(40 * var(--u));
+  left: calc(330 * var(--u)); width: calc(17 * var(--u));
+  height: calc(17 * var(--u)); border-radius: 50%;
+  background: radial-gradient(#27405e 20%, #08090b 55%);
+  box-shadow: 0 0 0 1px #303338; }
+#screen { position: absolute; top: calc(104 * var(--u)); left: 50%;
+  transform: translateX(-50%); height: calc(777 * var(--u));
+  width: calc(437 * var(--u)); background: #000; cursor: pointer;
+  touch-action: none; }
+#keys { position: absolute; left: calc(27 * var(--u));
+  right: calc(27 * var(--u)); top: calc(888 * var(--u));
+  height: calc(76 * var(--u)); display: flex; }
+#keys button { flex: 1; border: 0; background: none; color: #e5432f;
+  border-radius: 12px; cursor: pointer; touch-action: none; }
+#keys svg { height: calc(28 * var(--u)); display: block; margin: auto;
+  fill: none; stroke: currentColor; stroke-width: 2; stroke-linecap: round;
+  stroke-linejoin: round; }
+.side { position: absolute; right: calc(-11 * var(--u));
+  width: calc(7 * var(--u)); border: 0; padding: 0; background: #4a4e53;
+  border-radius: 0 4px 4px 0; cursor: pointer; touch-action: none; }
+/* Easier to hit than they look */
+.side::after { content: ""; position: absolute; inset: 0 -14px 0 -4px; }
+#volumeup { top: calc(190 * var(--u)); height: calc(62 * var(--u)); }
+#volumedown { top: calc(254 * var(--u)); height: calc(62 * var(--u)); }
+#power { top: calc(350 * var(--u)); height: calc(66 * var(--u)); }
+#phone button:hover { filter: brightness(1.35); }
+#phone button.held { filter: brightness(1.8); }
+button:focus-visible { outline: 2px solid #2b7de0; outline-offset: 2px; }
+#panel { width: 290px; }
+h1 { font-size: 21px; margin: 0 0 4px; }
+#state { margin: 0 0 18px; min-height: 3em; }
+#panel button { font: inherit; padding: 8px 14px; margin: 0 6px 8px 0;
+  border: 1px solid #aeb4bb; border-radius: 8px; background: #fff;
+  color: inherit; cursor: pointer; }
+#panel button:hover { background: #f1f4f7; }
+#panel [hidden] { display: none; }
+dl { display: grid; grid-template-columns: auto 1fr; gap: 6px 14px;
+  margin: 14px 0 0; font-size: 14px; }
+dt { font-weight: 600; } dd { margin: 0; }
+</style>
+</head>
+<body>
+<main id="phone" aria-label="Xiaomi Redmi 2">
+  <div id="speaker"></div><div id="camera"></div>
+  <canvas id="screen" width="720" height="1280"></canvas>
+  <div id="keys">
+    <button data-key="menu" aria-label="Menu" title="Menu"><svg
+      viewBox="0 0 24 24"><path d="M4 6h16M4 12h16M4 18h16"/></svg></button>
+    <button data-key="ac_home" aria-label="Accueil" title="Accueil"><svg
+      viewBox="0 0 24 24"><rect x="4" y="4" width="16" height="16"
+      rx="3"/></svg></button>
+    <button data-key="ac_back" aria-label="Retour" title="Retour"><svg
+      viewBox="0 0 24 24"><path d="M15 4l-8 8 8 8"/></svg></button>
+  </div>
+  <button class="side" id="volumeup" data-key="volumeup"
+    aria-label="Volume +" title="Volume +"></button>
+  <button class="side" id="volumedown" data-key="volumedown"
+    aria-label="Volume −" title="Volume −"></button>
+  <button class="side" id="power" data-key="power"
+    aria-label="Marche/arrêt" title="Marche/arrêt"></button>
+</main>
+<aside id="panel">
+  <h1>Xiaomi Redmi 2</h1>
+  <p id="state" role="status">Connexion…</p>
+  <div id="off" hidden>
+    <button data-start="">Démarrer</button>
+    <button data-start="fastboot">Fastboot</button>
+    <button data-start="recovery">Recovery</button>
+  </div>
+  <div id="on" hidden><button id="stop">Couper l'alimentation</button></div>
+  <dl>
+    <dt>Toucher</dt><dd>clic ; glisser pour faire défiler</dd>
+    <dt>Veille</dt><dd>bouton du bas, à droite du cadre</dd>
+    <dt>Éteindre</dt><dd>maintenir ce même bouton, toucher « Power off » deux fois, puis
+      « Couper l'alimentation » une demi-minute après l'écran noir</dd>
+    <dt>Volume</dt><dd>les deux boutons au-dessus</dd>
+  </dl>
+</aside>
+<script>
+"use strict";
+const $ = id => document.getElementById(id);
+const canvas = $("screen"), ctx = canvas.getContext("2d");
+let running = false;
+
+const post = (path, body) => fetch(path, { method: "POST",
+  headers: { "Content-Type": "application/json" },
+  body: JSON.stringify(body) });
+
+/*
+ * Events leave in order; movements that wait for their turn are merged. A
+ * mouse click can be shorter than the slow phone needs to notice a finger.
+ */
+const SHORTEST_MS = 150, pressed = {};
+let queue = [], sending = false;
+async function send(event) {
+  const last = queue[queue.length - 1];
+  if (last && event.x !== undefined && event.down === undefined &&
+      last.x !== undefined && last.down === undefined) {
+    queue[queue.length - 1] = event;
+  } else {
+    queue.push(event);
+  }
+  if (sending) return;
+  sending = true;
+  while (queue.length) {
+    const next = queue.shift(), what = next.key || "finger";
+    if (next.down === false) {
+      const rest = (pressed[what] || 0) + SHORTEST_MS - performance.now();
+      if (rest > 0) await new Promise(done => setTimeout(done, rest));
+    }
+    try { await post("/input", [next]); } catch { /* state() reports it */ }
+    if (next.down) pressed[what] = performance.now();
+  }
+  sending = false;
+}
+
+const place = e => {
+  const r = canvas.getBoundingClientRect();
+  return { x: Math.round((e.clientX - r.left) / r.width * 720),
+           y: Math.round((e.clientY - r.top) / r.height * 1280) };
+};
+let finger = null;
+canvas.addEventListener("pointerdown", e => {
+  if (e.button || finger !== null) return;
+  finger = e.pointerId;
+  canvas.setPointerCapture(finger);
+  send({ ...place(e), down: true });
+});
+canvas.addEventListener("pointermove", e => {
+  if (e.pointerId === finger) send(place(e));
+});
+for (const name of ["pointerup", "pointercancel"]) {
+  canvas.addEventListener(name, e => {
+    if (e.pointerId !== finger) return;
+    finger = null;
+    send({ ...place(e), down: false });
+  });
+}
+
+for (const b of document.querySelectorAll("[data-key]")) {
+  const set = down => {
+    if (b.classList.contains("held") === down) return;
+    b.classList.toggle("held", down);
+    send({ key: b.dataset.key, down });
+  };
+  b.addEventListener("pointerdown", e => {
+    if (e.button) return;
+    b.setPointerCapture(e.pointerId);
+    set(true);
+  });
+  for (const name of ["pointerup", "pointercancel", "blur"]) {
+    b.addEventListener(name, () => set(false));
+  }
+  b.addEventListener("keydown", e => {
+    if (e.key === " " || e.key === "Enter") { e.preventDefault(); set(true); }
+  });
+  b.addEventListener("keyup", () => set(false));
+  b.addEventListener("contextmenu", e => e.preventDefault());
+}
+
+for (const b of document.querySelectorAll("[data-start]")) {
+  b.onclick = async () => { await post("/start", b.dataset.start); state(); };
+}
+$("stop").onclick = async () => {
+  if (confirm("Couper l'alimentation revient à retirer la batterie. " +
+              "Continuer ?")) {
+    await post("/stop", null);
+    state();
+  }
+};
+
+async function state() {
+  try {
+    const s = await (await fetch("/state")).json(), t = Math.floor(s.seconds);
+    running = s.running;
+    $("state").textContent = !running ? "Éteint." :
+      s.leaving ? "Android s'éteint (trop chaud ou batterie vide) : cela prend quelques minutes, il ignore le toucher." :
+      `Allumé depuis ${Math.floor(t / 60)} min ${t % 60} s.` +
+      (s.resumed ? "" : t < 420 ? " Android met 5 à 8 minutes à démarrer." :
+       t < 900 ? " Android finit de s'installer : il reste lent jusqu'à " +
+                 "15 minutes. S'il dit « isn't responding », touchez Wait." :
+                 "");
+    $("on").hidden = !running;
+    $("off").hidden = running;
+    if (!running) ctx.clearRect(0, 0, canvas.width, canvas.height);
+  } catch {
+    running = false;
+    $("state").textContent = "L'émulateur ne répond plus : relancez le programme.";
+    $("on").hidden = $("off").hidden = true;
+  }
+}
+
+async function frames() {
+  for (let seen = 0; ;) {
+    try {
+      const r = await fetch("/frame?" + seen);
+      if (r.status !== 200) continue;
+      const w = +r.headers.get("X-Width"), h = +r.headers.get("X-Height");
+      const from = new Uint8Array(await r.arrayBuffer());
+      const image = ctx.createImageData(w, h), to = image.data;
+      for (let i = 0, j = 0; j < to.length; i += 3, j += 4) {
+        to[j] = from[i]; to[j + 1] = from[i + 1]; to[j + 2] = from[i + 2];
+        to[j + 3] = 255;
+      }
+      if (canvas.width !== w) canvas.width = w;
+      if (canvas.height !== h) canvas.height = h;
+      if (running) ctx.putImageData(image, 0, 0);
+      seen = +r.headers.get("X-Version");
+    } catch {
+      await new Promise(done => setTimeout(done, 1000));
+    }
+  }
+}
+
+state().then(frames);
+setInterval(state, 2000);
+</script>
+</body>
+</html>

@@ -1,0 +1,267 @@
+Invalidating a page on all CPUs stops all of them, for every single page. Linux
+does that for its temporary mappings (kmap_atomic), which only one CPU uses,
+and Android's 32-bit kernel creates one whenever it clears or copies a page.
+Look first whether another CPU can have the page at all, and otherwise
+invalidate it only here.
+
+QEMU remembers large pages as one region that covers all of them. For this
+kernel, which maps its memory in units of 1 MiB, that was everything from
+0xc0000000, so each temporary mapping emptied the whole TLB. Use a map.
+
+diff --git a/accel/tcg/cputlb.c b/accel/tcg/cputlb.c
+--- a/accel/tcg/cputlb.c
++++ b/accel/tcg/cputlb.c
+@@ -259,8 +259,7 @@ static void tlb_mmu_resize_locked(CPUTLB
+ static void tlb_mmu_flush_locked(CPUTLBDesc *desc, CPUTLBDescFast *fast)
+ {
+     desc->n_used_entries = 0;
+-    desc->large_page_addr = -1;
+-    desc->large_page_mask = -1;
++    bitmap_zero(desc->large_pages, CPU_TLB_LARGE_UNITS);
+     desc->vindex = 0;
+     memset(fast->table, -1, sizeof_tlb(fast));
+     memset(desc->vtable, -1, sizeof(desc->vtable));
+@@ -502,14 +501,18 @@ static inline void tlb_flush_vtlb_page_l
+     tlb_flush_vtlb_page_mask_locked(cpu, mmu_idx, page, -1);
+ }
+ 
++/* Return true if a large page may cover this one. */
++static bool tlb_in_large_page(const CPUTLBDesc *d, vaddr page)
++{
++    return test_bit((page >> CPU_TLB_LARGE_BITS) % CPU_TLB_LARGE_UNITS,
++                    d->large_pages);
++}
++
+ /* Return true if the entire tlb was flushed. */
+ static bool tlb_flush_page_locked(CPUState *cpu, int midx, vaddr page)
+ {
+-    vaddr lp_addr = cpu->neg.tlb.d[midx].large_page_addr;
+-    vaddr lp_mask = cpu->neg.tlb.d[midx].large_page_mask;
+-
+     /* Check if we need to flush due to large pages.  */
+-    if ((page & lp_mask) == lp_addr) {
++    if (tlb_in_large_page(&cpu->neg.tlb.d[midx], page)) {
+         tlb_flush_one_mmuidx_locked(cpu, midx, get_clock_realtime());
+         return true;
+     }
+@@ -617,10 +620,81 @@ void tlb_flush_page(CPUState *cpu, vaddr
+     tlb_flush_page_by_mmuidx(cpu, addr, ALL_MMUIDX_BITS);
+ }
+ 
++/*
++ * Whether a cpu, usually another one, may still use its translation of a page.
++ * A cpu which executes code from the page has it in its jump cache, because
++ * it entered the page with a lookup and has not left it since.
++ */
++static bool tlb_may_have_page(CPUState *cpu, vaddr addr, MMUIdxMap idxmap)
++{
++    CPUTLB *tlb = &cpu->neg.tlb;
++    CPUJumpCache *jc = cpu->tb_jmp_cache;
++    bool found = false;
++
++    if (!jc || qatomic_load_acquire(&tlb->c.filling)) {
++        return true;
++    }
++
++    qemu_spin_lock(&tlb->c.lock);
++    for (int midx = 0; midx < NB_MMU_MODES && !found; midx++) {
++        CPUTLBDesc *d = &tlb->d[midx];
++
++        /* A mode which is not dirty is empty.  */
++        if (!((idxmap & tlb->c.dirty) >> midx & 1)) {
++            continue;
++        }
++        found = tlb_in_large_page(d, addr) ||
++                tlb_hit_page_anyprot(tlb_entry(cpu, midx, addr), addr);
++        for (int i = 0; i < CPU_VTLB_SIZE && !found; i++) {
++            found = tlb_hit_page_anyprot(&d->vtable[i], addr);
++        }
++    }
++    qemu_spin_unlock(&tlb->c.lock);
++
++    /* Code can also reach into the page from the previous one.  */
++    for (int n = 0; n < 2 && !found; n++) {
++        vaddr page = addr - n * TARGET_PAGE_SIZE;
++        int first = tb_jmp_cache_hash_page(page);
++
++        for (int i = first; i < first + TB_JMP_PAGE_SIZE && !found; i++) {
++            found = qatomic_read(&jc->array[i].tb) &&
++                    (qatomic_read(&jc->array[i].pc) & TARGET_PAGE_MASK) ==
++                    page;
++        }
++    }
++    return found;
++}
++
++/*
++ * Kernels broadcast the invalidation of pages which only one cpu has used.
++ * Then there is nothing to wait for, and the other cpus can go on.
++ */
++static bool tlb_flush_page_is_local(CPUState *src_cpu, vaddr addr,
++                                    MMUIdxMap idxmap)
++{
++    CPUState *cpu;
++
++    /* Pairs with tlb_fill_align: it sees the new page table, or we see it.  */
++    smp_mb();
++    CPU_FOREACH(cpu) {
++        if (flush_reaches(src_cpu, cpu) &&
++            tlb_may_have_page(cpu, addr, idxmap)) {
++            return false;
++        }
++    }
++    return true;
++}
++
+ void tlb_flush_page_by_mmuidx_all_cpus_synced(CPUState *src_cpu,
+                                               vaddr addr,
+                                               MMUIdxMap idxmap)
+ {
++    if (tlb_flush_page_is_local(src_cpu, addr & TARGET_PAGE_MASK, idxmap)) {
++        tlb_flush_page_by_mmuidx_async_0(src_cpu, addr & TARGET_PAGE_MASK,
++                                         idxmap);
++        return;
++    }
++
+     /* This should already be page aligned */
+     addr &= TARGET_PAGE_MASK;
+ 
+@@ -685,14 +759,13 @@ static bool tlb_flush_range_locked(CPUSt
+         return true;
+     }
+ 
+-    /*
+-     * Check if we need to flush due to large pages.
+-     * Because large_page_mask contains all 1's from the msb,
+-     * we only need to test the end of the range.
+-     */
+-    if (((addr + len - 1) & d->large_page_mask) == d->large_page_addr) {
+-        tlb_flush_one_mmuidx_locked(cpu, midx, get_clock_realtime());
+-        return true;
++    /* Check if we need to flush due to large pages.  */
++    for (vaddr i = 0; i < len; i += 1 << CPU_TLB_LARGE_BITS) {
++        if (tlb_in_large_page(d, addr + i) ||
++            tlb_in_large_page(d, addr + len - 1)) {
++            tlb_flush_one_mmuidx_locked(cpu, midx, get_clock_realtime());
++            return true;
++        }
+     }
+ 
+     for (vaddr i = 0; i < len; i += TARGET_PAGE_SIZE) {
+@@ -972,23 +1045,17 @@ static void tlb_set_dirty(CPUState *cpu,
+ static void tlb_add_large_page(CPUState *cpu, int mmu_idx,
+                                vaddr addr, uint64_t size)
+ {
+-    vaddr lp_addr = cpu->neg.tlb.d[mmu_idx].large_page_addr;
+-    vaddr lp_mask = ~(size - 1);
++    unsigned long *map = cpu->neg.tlb.d[mmu_idx].large_pages;
++    uint64_t first = (addr & -size) >> CPU_TLB_LARGE_BITS;
++    uint64_t units = MAX(size >> CPU_TLB_LARGE_BITS, 1);
+ 
+-    if (lp_addr == (vaddr)-1) {
+-        /* No previous large page.  */
+-        lp_addr = addr;
+-    } else {
+-        /* Extend the existing region to include the new page.
+-           This is a compromise between unnecessary flushes and
+-           the cost of maintaining a full variable size TLB.  */
+-        lp_mask &= cpu->neg.tlb.d[mmu_idx].large_page_mask;
+-        while (((lp_addr ^ addr) & lp_mask) != 0) {
+-            lp_mask <<= 1;
+-        }
++    if (units >= CPU_TLB_LARGE_UNITS) {
++        bitmap_fill(map, CPU_TLB_LARGE_UNITS);
++        return;
++    }
++    for (uint64_t i = 0; i < units; i++) {
++        set_bit((first + i) % CPU_TLB_LARGE_UNITS, map);
+     }
+-    cpu->neg.tlb.d[mmu_idx].large_page_addr = lp_addr & lp_mask;
+-    cpu->neg.tlb.d[mmu_idx].large_page_mask = lp_mask;
+ }
+ 
+ static inline void tlb_set_compare(CPUTLBEntryFull *full, CPUTLBEntry *ent,
+@@ -1234,10 +1301,15 @@ static bool tlb_fill_align(CPUState *cpu
+     const TCGCPUOps *ops = cpu->cc->tcg_ops;
+     CPUTLBEntryFull full;
+ 
++    qatomic_set(&cpu->neg.tlb.c.filling, true);
++    /* Pairs with tlb_flush_page_is_local.  */
++    smp_mb();
++
+     if (ops->tlb_fill_align) {
+         if (ops->tlb_fill_align(cpu, &full, addr, type, mmu_idx,
+                                 memop, size, probe, ra)) {
+             tlb_set_page_full(cpu, mmu_idx, addr, &full);
++            qatomic_store_release(&cpu->neg.tlb.c.filling, false);
+             return true;
+         }
+     } else {
+@@ -1246,9 +1318,11 @@ static bool tlb_fill_align(CPUState *cpu
+             ops->do_unaligned_access(cpu, addr, type, mmu_idx, ra);
+         }
+         if (ops->tlb_fill(cpu, addr, size, type, mmu_idx, probe, ra)) {
++            qatomic_store_release(&cpu->neg.tlb.c.filling, false);
+             return true;
+         }
+     }
++    qatomic_store_release(&cpu->neg.tlb.c.filling, false);
+     assert(probe);
+     return false;
+ }
+diff --git a/accel/tcg/cpu-exec.c b/accel/tcg/cpu-exec.c
+--- a/accel/tcg/cpu-exec.c
++++ b/accel/tcg/cpu-exec.c
+@@ -542,6 +542,8 @@ static void cpu_exec_longjmp_cleanup(CPU
+         tb_unlock_pages(tcg_ctx->gen_tb);
+         tcg_ctx->gen_tb = NULL;
+     }
++    /* Nor does the fault leave a translation to wait for.  */
++    qatomic_store_release(&cpu->neg.tlb.c.filling, false);
+ #endif
+     if (bql_locked()) {
+         bql_unlock();
+diff --git a/include/hw/core/cpu.h b/include/hw/core/cpu.h
+--- a/include/hw/core/cpu.h
++++ b/include/hw/core/cpu.h
+@@ -280,19 +280,22 @@ struct CPUTLBEntryFull {
+     } extra;
+ };
+ 
++/* The map of large pages covers 4 GiB in units of 1 MiB.  */
++#define CPU_TLB_LARGE_BITS 20
++#define CPU_TLB_LARGE_UNITS 4096
++
+ /*
+  * Data elements that are per MMU mode, minus the bits accessed by
+  * the TCG fast path.
+  */
+ typedef struct CPUTLBDesc {
+     /*
+-     * Describe a region covering all of the large pages allocated
+-     * into the tlb.  When any page within this region is flushed,
+-     * we must flush the entire tlb.  The region is matched if
+-     * (addr & large_page_mask) == large_page_addr.
++     * Where the large pages in the tlb are: one bit for each unit of
++     * 1 << CPU_TLB_LARGE_BITS bytes, counted modulo the size of the map.
++     * When any page within such a unit is flushed, we must flush the
++     * entire tlb.
+      */
+-    vaddr large_page_addr;
+-    vaddr large_page_mask;
++    DECLARE_BITMAP(large_pages, CPU_TLB_LARGE_UNITS);
+     /* host time (in ns) at the beginning of the time window */
+     int64_t window_begin_ns;
+     /* maximum number of entries observed in the window */
+@@ -319,6 +322,11 @@ typedef struct CPUTLBCommon {
+      */
+     MMUIdxMap dirty;
+     /*
++     * Set while this cpu looks for a translation which is not in the table
++     * yet, so that others do not take the page for absent.
++     */
++    bool filling;
++    /*
+      * Statistics.  These are not lock protected, but are read and
+      * written atomically.  This allows the monitor to print a snapshot
+      * of the stats without interfering with the cpu.
