@@ -1,22 +1,31 @@
 # Fairphone 4: state, plan and limits
 
-The goal is the same as for the Redmi 2: the phone's own software, unmodified, on a model of its hardware. **It is far from reached.** So far there is a machine without the phone's firmware.
+The goal is the same as for the Redmi 2: the phone's own software, unmodified, on a model of its hardware. **It is far from reached.** So far unmodified mainline Linux starts on the machine and uses its storage; none of the phone's own software runs.
 
 [C] means confirmed in the source named, [J] my judgement, [?] not known.
 
 ## What works
 
-`-M fairphone4` in QEMU, checked by `tests/fairphone4.py`, which needs no firmware:
+`-M fairphone4` in QEMU. `tests/fairphone4.py` checks single parts. `tests/fp4_linux.py` starts Linux 6.18.71 with the phone's own device tree from Linux on all 8 cores, which takes about 2 seconds; it finds two storage units and an `frp` partition, and reads and writes them. Neither needs firmware.
 
 | Part | State |
 |---|---|
 | Processors | 6 Cortex-A55 and 2 Cortex-A76. The phone has Kryo 570 [C: sm7225.dtsi]; QEMU has no model of it |
 | Interrupts, timers | GICv3, per-core timers, memory-mapped timers |
 | Debug UART | Qualcomm's GENI engine, without DMA |
-| Storage | QEMU's UFS controller at the phone's address, several units, the replay-protected unit exists. Qualcomm's own registers and the PHY are missing. QEMU cannot save its state, so there are no savepoints |
-| Clocks, power, USB, display, GPU, IOMMU, pins | Addresses only; they read as zero |
+| Storage | QEMU's UFS controller with Qualcomm's registers and the PHY (`qcom_ufs.c`), several units; the replay-protected unit exists. No encryption engine. QEMU cannot save its state, so there are no savepoints |
+| Clocks | The main clock controller (`sm6350_gcc.c`): gates, sources, PLLs and power domains report what software set. Those of display, camera, video and GPU are missing |
+| Always-on processor (RPMh) | `qcom_rpmh.c` accepts every request for voltages, power levels and bus speeds, and remembers it. Its firmware does not run |
+| Power chips | The bus (`qcom_pmic_arb.c`) and the identity of the four chips; their registers only store values |
+| Pins | `sm6350_tlmm.c`: outputs and pull resistors, no interrupts |
+| IOMMU | The Redmi 2's model, extended to 64-bit tables; only the storage is behind it, and its interrupts are not connected |
+| USB, display, GPU, SD card, sensors, wake-up controller, shared memory between processors | Addresses only; they read as zero |
 
-Addresses and interrupts are from Linux's device trees [C: sm6350.dtsi, sm7225-fairphone-fp4.dts].
+Addresses and interrupts are from Linux's device trees [C: sm6350.dtsi, sm7225-fairphone-fp4.dts], registers from its drivers.
+
+**Made up, because I know no source for it:** the contents of the command database (addresses, power levels, bus parameters; only the names are Linux's), the version of the UFS controller, the revisions of the power chips and the numbers of their peripherals on the bus, and the reset values of the clock controller. Linux accepts them. The phone's own firmware may expect others, and it brings its own command database.
+
+Linux passing means that the parts behave as its drivers expect. It says little about XBL, which sets up much that Linux finds ready.
 
 ## What carries over from the Redmi 2
 
@@ -54,7 +63,7 @@ Each step ends with something to test. A step can fail, and then the later ones 
 | # | Step | Done when |
 |---|---|---|
 | 1 | Processors, interrupts, timers, UART, UFS | **Done** |
-| 2 | Clocks, pins, RPMh, command database, PMIC bus, UFS PHY | Mainline Linux starts and finds the storage |
+| 2 | Clocks, pins, RPMh, command database, PMIC bus, UFS PHY | **Done:** mainline Linux starts and finds the storage |
 | 3 | Boot ROM substitute, then XBL | XBL prints its log and loads the next images |
 | 4 | TrustZone, hypervisor, always-on processor | They hand over to ABL |
 | 5 | USB device mode of DWC3 | Original Fastboot answers and says "locked" |

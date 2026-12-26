@@ -1,0 +1,56 @@
+target/arm: extended power states in PSCI
+
+PSCI firmware may use one of two formats for the power state of CPU_SUSPEND,
+and says which. QEMU only had the original one. The Fairphone 4's device tree
+has numbers in the extended format; Linux checks them and does without idle
+states and without the power domains that belong to them otherwise. All states
+still just wait for an interrupt.
+
+--- a/target/arm/cpu.h
++++ b/target/arm/cpu.h
+@@ -1050,6 +1050,8 @@ struct ArchCPU {
+      * 0 - disabled, 1 - smc, 2 - hvc
+      */
+     uint32_t psci_conduit;
++    /* CPU_SUSPEND takes the extended format of the power state */
++    bool psci_extended_state;
+ 
+     /* For v8M, initial value of the Secure VTOR */
+     uint32_t init_svtor;
+--- a/target/arm/tcg/psci.c
++++ b/target/arm/tcg/psci.c
+@@ -161,8 +161,11 @@ void arm_handle_psci_call(ARMCPU *cpu)
+     case QEMU_PSCI_0_1_FN_CPU_SUSPEND:
+     case QEMU_PSCI_0_2_FN_CPU_SUSPEND:
+     case QEMU_PSCI_0_2_FN64_CPU_SUSPEND:
+-        /* Affinity levels are not supported in QEMU */
+-        if (param[1] & 0xfffe0000) {
++        /*
++         * Affinity levels are not supported in QEMU. In the extended format,
++         * bits 27:0 are a number that only the firmware understands.
++         */
++        if (param[1] & (cpu->psci_extended_state ? 0xb0000000 : 0xfffe0000)) {
+             ret = QEMU_PSCI_RET_INVALID_PARAMS;
+             break;
+         }
+@@ -187,12 +190,18 @@ void arm_handle_psci_call(ARMCPU *cpu)
+         case QEMU_PSCI_0_2_FN64_CPU_ON:
+         case QEMU_PSCI_0_1_FN_CPU_OFF:
+         case QEMU_PSCI_0_2_FN_CPU_OFF:
++        case QEMU_PSCI_1_0_FN_PSCI_FEATURES:
++            if (!(param[1] & QEMU_PSCI_0_2_64BIT) || is_a64(env)) {
++                ret = 0;
++                break;
++            }
++            ret = QEMU_PSCI_RET_NOT_SUPPORTED;
++            break;
+         case QEMU_PSCI_0_1_FN_CPU_SUSPEND:
+         case QEMU_PSCI_0_2_FN_CPU_SUSPEND:
+         case QEMU_PSCI_0_2_FN64_CPU_SUSPEND:
+-        case QEMU_PSCI_1_0_FN_PSCI_FEATURES:
+             if (!(param[1] & QEMU_PSCI_0_2_64BIT) || is_a64(env)) {
+-                ret = 0;
++                ret = cpu->psci_extended_state ? 2 : 0;
+                 break;
+             }
+             /* fallthrough */

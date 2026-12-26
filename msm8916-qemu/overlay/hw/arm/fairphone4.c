@@ -1,6 +1,6 @@
 /*
- * Fairphone 4 (Qualcomm Snapdragon 750G, SM7225): processors, interrupts,
- * timers, debug UART and UFS storage. The phone's own firmware does not run.
+ * Fairphone 4 (Qualcomm Snapdragon 750G, SM7225): what mainline Linux needs to
+ * start and to find the storage. The phone's own firmware does not run.
  *
  * SPDX-License-Identifier: GPL-2.0-or-later
  *
@@ -14,6 +14,9 @@
  *    how it is really laid out, and Linux does not say.
  *  - The number of interrupt lines is a guess that covers all known ones.
  *  - The boot ROM's address is not known, so nothing starts from it.
+ *  - The machine leaves the always-on processor's command database in memory,
+ *    as that processor does not run. See qcom_rpmh.c.
+ *  - Interrupts of the SMMU are not connected.
  */
 
 #include "qemu/osdep.h"
@@ -26,12 +29,18 @@
 #include "hw/core/boards.h"
 #include "hw/core/qdev-properties.h"
 #include "hw/core/qdev-properties-system.h"
+#include "hw/core/loader.h"
 #include "hw/core/sysbus.h"
 #include "hw/cpu/cluster.h"
+#include "hw/gpio/sm6350_tlmm.h"
 #include "hw/intc/arm_gicv3.h"
+#include "hw/misc/msm_smmu.h"
+#include "hw/misc/qcom_pmic_arb.h"
+#include "hw/misc/qcom_rpmh.h"
+#include "hw/misc/sm6350_gcc.h"
 #include "hw/misc/unimp.h"
 #include "hw/timer/qct-qtimer.h"
-#include "hw/ufs/ufs-sysbus.h"
+#include "hw/ufs/qcom_ufs.h"
 #include "qobject/qlist.h"
 #include "system/address-spaces.h"
 #include "system/qtest.h"
@@ -46,10 +55,21 @@
 #define FP4_NUM_SPIS        960
 
 #define FP4_UFS_BASE        0x01d84000
-#define FP4_UFS_SIZE        0x3000
+#define FP4_UFS_PHY_BASE    0x01d87000
+#define FP4_UFS_STREAM      0x80
 #define FP4_UFS_SPI         265
 #define FP4_UART9_BASE      0x0098c000
 #define FP4_UART9_SPI       356
+#define FP4_GCC_BASE        0x00100000
+#define FP4_PMIC_CORE_BASE  0x0c440000
+#define FP4_PMIC_WRITE_BASE 0x0c600000
+#define FP4_PMIC_READ_BASE  0x0e600000
+#define FP4_TLMM_BASE       0x0f100000
+#define FP4_SMMU_BASE       0x15000000
+#define FP4_SMMU_BANKS_AT   0x80000
+#define FP4_RPMH_BASE       0x18200000
+#define FP4_RPMH_SPI        3
+#define FP4_COMMAND_DB_BASE 0x80860000
 #define FP4_IMEM_BASE       0x14680000
 #define FP4_IMEM_SIZE       0x2e000
 #define FP4_GICD_BASE       0x17a00000
@@ -84,22 +104,52 @@ static const struct {
     hwaddr addr;
     uint64_t size;
 } fp4_unimplemented[] = {
-    { "fp4.gcc", 0x00100000, 0x1f0000 },
     { "fp4.ipcc", 0x00408000, 0x1000 },
     { "fp4.qfprom", 0x00784000, 0x3000 },
+    { "fp4.rng", 0x00793000, 0x1000 },
+    { "fp4.gpi-dma0", 0x00800000, 0x60000 },
+    { "fp4.qup0-engines", 0x00880000, 0x18000 },
+    { "fp4.qup0", 0x008c0000, 0x2000 },
+    { "fp4.gpi-dma1", 0x00900000, 0x60000 },
+    { "fp4.qup1-engines", 0x00980000, 0x18000 },
     { "fp4.qup1", 0x009c0000, 0x2000 },
-    { "fp4.ufs-phy", 0x01d87000, 0x1000 },
+    { "fp4.config-noc", 0x01500000, 0x28000 },
+    { "fp4.system-noc", 0x01620000, 0x17080 },
+    { "fp4.aggre1-noc", 0x016e0000, 0x15080 },
+    { "fp4.aggre2-noc", 0x01700000, 0x1f880 },
+    { "fp4.mmss-noc", 0x01740000, 0x1c100 },
     { "fp4.ufs-ice", 0x01d90000, 0x8000 },
+    { "fp4.crypto", 0x01dc4000, 0x3c000 },
+    { "fp4.ipa", 0x01e04000, 0x4f000 },
     { "fp4.tcsr-mutex", 0x01f40000, 0x40000 },
-    { "fp4.gpu", 0x03d00000, 0x40000 },
+    { "fp4.adsp", 0x03000000, 0x10000 },
+    { "fp4.gpu", 0x03d00000, 0xa1000 },
+    { "fp4.modem", 0x04080000, 0x10000 },
+    { "fp4.cdsp", 0x08300000, 0x10000 },
+    { "fp4.sd-card", 0x08804000, 0x1000 },
+    { "fp4.usb-phy", 0x088e3000, 0x8000 },
+    { "fp4.dc-noc", 0x09160000, 0x3200 },
+    { "fp4.cache", 0x09200000, 0x50000 },
+    { "fp4.cache-broadcast", 0x09600000, 0x50000 },
+    { "fp4.gem-noc", 0x09680000, 0x3e200 },
+    { "fp4.npu-noc", 0x09990000, 0x1600 },
+    { "fp4.bandwidth", 0x090b6000, 0x18000 },
     { "fp4.usb", 0x0a600000, 0x100000 },
-    { "fp4.display", 0x0ae00000, 0x100000 },
+    { "fp4.videocc", 0x0aaf0000, 0x10000 },
+    { "fp4.camera", 0x0ac4a000, 0xcc000 },
+    { "fp4.display", 0x0ae00000, 0x120000 },
     { "fp4.pdc", 0x0b220000, 0x30000 },
-    { "fp4.spmi", 0x0c440000, 0x1100 },
-    { "fp4.tlmm", 0x0f100000, 0x300000 },
-    { "fp4.smmu", 0x15000000, 0x100000 },
+    { "fp4.gmu-pdc", 0x0b290000, 0x10000 },
+    { "fp4.gmu-seq", 0x0b490000, 0x10000 },
+    { "fp4.thermal", 0x0c222000, 0x44000 },
+    { "fp4.aoss-qmp", 0x0c300000, 0x1000 },
+    { "fp4.rpmh-stats", 0x0c3f0000, 0x1000 },
     { "fp4.watchdog", 0x17c10000, 0x1000 },
-    { "fp4.rsc", 0x18200000, 0x30000 },
+    { "fp4.osm-l3", 0x18321000, 0x1000 },
+    { "fp4.cpufreq", 0x18323000, 0x4000 },
+    { "fp4.wifi", 0x18800000, 0x800000 },
+    { "fp4.spmi-config", 0x0c40a000, 0x26000 },
+    { "fp4.spmi-irq", 0x0e700000, 0xa0000 },
 };
 
 static struct arm_boot_info fp4_binfo = {
@@ -131,6 +181,8 @@ static void fp4_create_cpus(MachineState *machine, DeviceState **cpus)
         cpus[i] = DEVICE(object_new(types[big]));
         object_property_add_child(OBJECT(clusters[big]), "cpu[*]",
                                   OBJECT(cpus[i]));
+        /* The phone's device tree has its idle states in this format */
+        ARM_CPU(cpus[i])->psci_extended_state = true;
         qdev_prop_set_uint64(cpus[i], "mp-affinity", i << ARM_AFF1_SHIFT);
         qdev_prop_set_uint64(cpus[i], "cntfrq", FP4_COUNTER_HZ);
         qdev_prop_set_bit(cpus[i], "has_el3", true);
@@ -223,18 +275,51 @@ static void fp4_create_qtimer(MachineState *machine, DeviceState *gic)
 /* Logical units: -device ufs-lu,drive=<id>,lun=<number> */
 static void fp4_create_ufs(MachineState *machine, DeviceState *gic)
 {
-    DeviceState *dev = qdev_new(TYPE_SYSBUS_UFS);
+    DeviceState *smmu = qdev_new(TYPE_MSM_SMMU);
+    DeviceState *dev = qdev_new(TYPE_QCOM_UFS);
     SysBusDevice *sbd = SYS_BUS_DEVICE(dev);
-    MemoryRegion *regs = g_new(MemoryRegion, 1);
+    MemoryRegion *stream;
+
+    object_property_add_child(OBJECT(machine), "smmu", OBJECT(smmu));
+    qdev_prop_set_bit(smmu, "aarch64", true);
+    qdev_prop_set_uint32(smmu, "bank-offset", FP4_SMMU_BANKS_AT);
+    stream = msm_smmu_add_stream(MSM_SMMU(smmu), "fp4.ufs-dma",
+                                 FP4_UFS_STREAM);
+    sysbus_realize_and_unref(SYS_BUS_DEVICE(smmu), &error_fatal);
+    sysbus_mmio_map(SYS_BUS_DEVICE(smmu), 0, FP4_SMMU_BASE);
 
     object_property_add_child(OBJECT(machine), "ufs", OBJECT(dev));
-    qdev_prop_set_uint8(dev, "num-lanes", 2);
+    object_property_set_link(OBJECT(dev), "dma", OBJECT(stream),
+                             &error_abort);
     sysbus_realize_and_unref(sbd, &error_fatal);
-    /* QEMU's controller has queue registers after those of the phone's */
-    memory_region_init_alias(regs, OBJECT(machine), "fp4.ufs",
-                             sysbus_mmio_get_region(sbd, 0), 0, FP4_UFS_SIZE);
-    memory_region_add_subregion(get_system_memory(), FP4_UFS_BASE, regs);
+    sysbus_mmio_map(sbd, 0, FP4_UFS_BASE);
+    sysbus_mmio_map(sbd, 1, FP4_UFS_PHY_BASE);
     sysbus_connect_irq(sbd, 0, qdev_get_gpio_in(gic, FP4_UFS_SPI));
+}
+
+static void fp4_create_power(MachineState *machine, DeviceState *gic)
+{
+    DeviceState *dev = qdev_new(TYPE_QCOM_RPMH);
+    g_autofree void *db = NULL;
+    size_t size;
+
+    object_property_add_child(OBJECT(machine), "rpmh", OBJECT(dev));
+    sysbus_realize_and_unref(SYS_BUS_DEVICE(dev), &error_fatal);
+    sysbus_mmio_map(SYS_BUS_DEVICE(dev), 0, FP4_RPMH_BASE);
+    for (int i = 0; i < QCOM_RPMH_NUM_DRVS; i++) {
+        sysbus_connect_irq(SYS_BUS_DEVICE(dev), i,
+                           qdev_get_gpio_in(gic, FP4_RPMH_SPI + i));
+    }
+
+    dev = qdev_new(TYPE_QCOM_PMIC_ARB);
+    object_property_add_child(OBJECT(machine), "pmic-arb", OBJECT(dev));
+    sysbus_realize_and_unref(SYS_BUS_DEVICE(dev), &error_fatal);
+    sysbus_mmio_map(SYS_BUS_DEVICE(dev), 0, FP4_PMIC_CORE_BASE);
+    sysbus_mmio_map(SYS_BUS_DEVICE(dev), 1, FP4_PMIC_WRITE_BASE);
+    sysbus_mmio_map(SYS_BUS_DEVICE(dev), 2, FP4_PMIC_READ_BASE);
+
+    db = qcom_rpmh_command_db(&size);
+    rom_add_blob_fixed("fp4.command-db", db, size, FP4_COMMAND_DB_BASE);
 }
 
 static void fp4_init(MachineState *machine)
@@ -250,6 +335,9 @@ static void fp4_init(MachineState *machine)
     gic = fp4_create_gic(machine, cpus);
     fp4_create_qtimer(machine, gic);
     fp4_create_ufs(machine, gic);
+    fp4_create_power(machine, gic);
+    sysbus_create_simple(TYPE_SM6350_GCC, FP4_GCC_BASE, NULL);
+    sysbus_create_simple(TYPE_SM6350_TLMM, FP4_TLMM_BASE, NULL);
 
     uart = qdev_new(TYPE_QCOM_GENI_UART);
     object_property_add_child(OBJECT(machine), "uart9", OBJECT(uart));
@@ -278,7 +366,7 @@ static void fp4_init(MachineState *machine)
 
 static void fp4_machine_init(MachineClass *mc)
 {
-    mc->desc = "Fairphone 4 (Snapdragon 750G, first parts only)";
+    mc->desc = "Fairphone 4 (Snapdragon 750G, incomplete)";
     mc->init = fp4_init;
     mc->min_cpus = 1;
     mc->max_cpus = FP4_NUM_CPUS;

@@ -78,8 +78,13 @@ config FAIRPHONE4
     depends on TCG && AARCH64
     select ARM_GIC
     select HEX_QTIMER
+    select MSM_SMMU
     select QCOM_GENI_UART
-    select UFS_SYSBUS
+    select QCOM_PMIC_ARB
+    select QCOM_RPMH
+    select QCOM_UFS
+    select SM6350_GCC
+    select SM6350_TLMM
     select UNIMP'
 device() { # directory symbol sources [selected symbols]
     add "$1/Kconfig" "config $2\$" "
@@ -106,11 +111,16 @@ device hw/misc WT88047_SENSORS "'wt88047_sensors.c'" I2C
 device hw/misc MSM8916_REGS "'msm8916_regs.c'"
 device hw/misc MSM8916_RPM "'msm8916_rpm.c'"
 device hw/misc MSM_CE "'msm_ce.c'"
+device hw/gpio SM6350_TLMM "'sm6350_tlmm.c'"
 device hw/gpio MSM8916_TLMM "'msm8916_tlmm.c'"
+device hw/misc QCOM_PMIC_ARB "'qcom_pmic_arb.c'"
+device hw/misc QCOM_RPMH "'qcom_rpmh.c'"
+device hw/misc SM6350_GCC "'sm6350_gcc.c'"
 device hw/misc MSM8916_GCC "'msm8916_gcc.c'"
 device hw/misc MSM8916_MPM "'msm8916_mpm.c'"
 device hw/misc MSM_SMMU "'msm_smmu.c'"
 device hw/misc MSM_SPMI "'msm_spmi_arb.c', 'pm8916.c'"
+device hw/ufs QCOM_UFS "'qcom_ufs.c'" UFS
 device hw/usb MSM_CI_UDC "'msm_ci_udc.c'"
 device hw/sd MSM_SDHCI "'msm_sdhci.c'" SDHCI
 # arm_common_ss is consumed at the end of this file, so insert before that

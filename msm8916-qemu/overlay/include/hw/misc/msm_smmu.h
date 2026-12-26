@@ -26,13 +26,14 @@ struct MsmSmmuState {
     qemu_irq context_irq;
     uint32_t bank_offset;       /* Offset of the context banks */
     uint32_t num_banks;
+    bool aarch64;               /* Later chips: also 64-bit tables */
     uint32_t *regs;
     uint32_t num_regs;
     MsmSmmuStream *stream[MSM_SMMU_MAX_STREAMS];
     unsigned num_streams;
 };
 
-/* Before realize; the returned region covers 4 GiB */
+/* After "aarch64" is set; the region covers 4 GiB, or 48 bits with it */
 MemoryRegion *msm_smmu_add_stream(MsmSmmuState *s, const char *name,
                                   uint32_t stream_id);
 
