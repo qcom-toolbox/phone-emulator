@@ -121,6 +121,7 @@ It prints the address to open. `<disk.qcow2>` keeps the phone's state; the first
 | `tests/lk.py <lk.bin>` (no firmware needed) | Little Kernel built from source reaches Fastboot |
 | `tests/fastboot.py <lk.bin> [--kernel]` (no firmware needed) | Fastboot commands and flashing; `--kernel` uses the real `fastboot` program (needs passwordless sudo and `vhci-hcd`) |
 | `tests/aboot.py [--chain] <wt.img>` | Xiaomi's `aboot`; with `--chain` the whole original boot chain |
+| `tests/fairphone4.py` (no firmware needed) | The start of a second phone, see [its plan](../fairphone4-plan.md): processors, interrupts, timers, UART and UFS |
 | `tests/twrp.py <wt.img> <twrp.img>` | Flash TWRP, then screen, touch, ADB, clock, battery, temperatures, every sensor, notification light, saving and resuming, restarts (2 to 4 minutes) |
 | `tests/android.py [--full] <wt.img> <twrp.img> [result.qcow2]` | `adb shell` on Xiaomi's original Android, its services and sensors, unplugging the cable (1 to 3 minutes); `--full` waits until Android has started completely, looks for the setup assistant on the screen and asks the graphics driver for failures (about 15 minutes) |
 | `tests/alarm.c` | Real-time clock alarm; build it static for Arm and run it in TWRP |

@@ -1,6 +1,6 @@
 #!/bin/bash
 # Usage (in WSL/Linux): ./build.sh [qemu-source-dir]
-# Fetches the pinned QEMU commit if needed, adds the MSM8916 files and builds.
+# Fetches the pinned QEMU commit if needed, adds the phones' files and builds.
 set -euo pipefail
 here=$(cd "$(dirname "$0")" && pwd)
 src=${1:-$HOME/msm8916-qemu/qemu}
@@ -70,7 +70,17 @@ config MSM8916_BOARDS
     select FT6436
     select IDLE_SKIPPER
     select SMB1360
-    select WT88047_SENSORS'
+    select WT88047_SENSORS
+
+config FAIRPHONE4
+    bool
+    default y
+    depends on TCG && AARCH64
+    select ARM_GIC
+    select HEX_QTIMER
+    select QCOM_GENI_UART
+    select UFS_SYSBUS
+    select UNIMP'
 device() { # directory symbol sources [selected symbols]
     add "$1/Kconfig" "config $2\$" "
 config $2
@@ -79,6 +89,7 @@ config $2
         "system_ss.add(when: 'CONFIG_$2', if_true: files($3))"
 }
 device hw/char MSM_UARTDM "'msm_uartdm.c'"
+device hw/char QCOM_GENI_UART "'qcom_geni_uart.c'"
 device hw/display MSM_MDSS "'msm_mdss.c', 'msm_dsi_panel.c'"
 device hw/display MSM_A3XX "'msm_a3xx.c', 'msm_a3xx_draw.c', 'msm_a3xx_shader.c', 'msm_a3xx_texture.c'"
 device hw/dma QCOM_BAM "'qcom_bam.c'"
@@ -104,7 +115,7 @@ device hw/usb MSM_CI_UDC "'msm_ci_udc.c'"
 device hw/sd MSM_SDHCI "'msm_sdhci.c'" SDHCI
 # arm_common_ss is consumed at the end of this file, so insert before that
 grep -q CONFIG_MSM8916 hw/arm/meson.build || sed -i \
-    "/CONFIG_FSL_IMX8MM_EVK/a arm_common_ss.add(when: 'CONFIG_MSM8916', if_true: files('msm8916.c'))\narm_common_ss.add(when: 'CONFIG_MSM8916_BOARDS', if_true: files('msm8916_boards.c'))" \
+    "/CONFIG_FSL_IMX8MM_EVK/a arm_common_ss.add(when: 'CONFIG_MSM8916', if_true: files('msm8916.c'))\narm_common_ss.add(when: 'CONFIG_MSM8916_BOARDS', if_true: files('msm8916_boards.c'))\narm_common_ss.add(when: 'CONFIG_FAIRPHONE4', if_true: files('fairphone4.c'))" \
     hw/arm/meson.build
 
 # Optimised for this computer: the phone is slow enough as it is
