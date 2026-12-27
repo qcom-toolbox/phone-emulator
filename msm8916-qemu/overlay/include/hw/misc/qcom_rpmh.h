@@ -25,6 +25,7 @@ struct QcomRpmhState {
     uint32_t num_drvs;
     uint32_t num_tcs;
     uint32_t num_commands;
+    uint32_t tcs_base;
     qemu_irq irq[QCOM_RPMH_NUM_DRVS];
     uint32_t regs[QCOM_RPMH_NUM_DRVS * QCOM_RPMH_DRV_SIZE / 4];
     uint32_t irq_status[QCOM_RPMH_NUM_DRVS];

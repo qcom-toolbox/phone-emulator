@@ -1,7 +1,7 @@
 /*
  * Fairphone 4 (Qualcomm Snapdragon 750G, SM7225): what the phone's own firmware
- * needs up to the Fastboot of its bootloader ABL, and what mainline Linux needs
- * to start and to find the storage.
+ * needs up to the Fastboot of its bootloader ABL and to its Recovery, and what
+ * mainline Linux needs to start and to find the storage.
  *
  * SPDX-License-Identifier: GPL-2.0-or-later
  *
@@ -10,14 +10,15 @@
  *
  * What is not known or differs:
  *  - The Kryo 570 cores are the closest ones that QEMU has, Cortex-A55 and
- *    Cortex-A76, and identify themselves as those.
+ *    Cortex-A76. The latter say that they are a Cortex-A77, on which those of
+ *    the phone are based: TrustZone stops on a core that it does not know.
  *  - RAM is one block from 2 GiB on. The bootloader of the phone finds out
  *    how it is really laid out, and Linux does not say.
  *  - The number of interrupt lines is a guess that covers all known ones.
  *  - The boot ROM is a substitute that is loaded with "-bios".
  *  - Without it, the always-on processor does not run, and the machine leaves
  *    a made-up command database in memory for Linux. See qcom_rpmh.c.
- *  - Interrupts of the SMMU are not connected.
+ *  - Of the devices behind I2C, only the touch controller is there.
  */
 
 #include "qemu/osdep.h"
@@ -35,15 +36,23 @@
 #include "hw/core/loader.h"
 #include "hw/core/sysbus.h"
 #include "hw/cpu/cluster.h"
+#include "hw/display/msm_dsi_panel.h"
+#include "hw/display/msm_mdss.h"
 #include "hw/gpio/sm6350_tlmm.h"
+#include "hw/i2c/qcom_geni_i2c.h"
+#include "hw/input/hx83112a.h"
 #include "hw/intc/arm_gicv3.h"
 #include "hw/misc/msm_ce.h"
 #include "hw/misc/msm_smmu.h"
+#include "hw/misc/qcom_ipcc.h"
+#include "hw/misc/qcom_pdc.h"
 #include "hw/misc/qcom_pka.h"
 #include "hw/misc/qcom_pmic_arb.h"
 #include "hw/misc/qcom_rpmh.h"
 #include "hw/misc/sm6350_gcc.h"
+#include "hw/misc/sm7225_camera.h"
 #include "hw/misc/sm7225_other.h"
+#include "hw/sd/msm_sdhci.h"
 #include "hw/timer/qct-qtimer.h"
 #include "hw/ufs/qcom_ufs.h"
 #include "hw/usb/qcom_dwc3_udc.h"
@@ -52,6 +61,8 @@
 #include "system/address-spaces.h"
 #include "system/qtest.h"
 #include "system/system.h"
+#include "target/arm/arm-powerctl.h"
+#include "target/arm/cpregs.h"
 #include "target/arm/cpu.h"
 #include "target/arm/cpu-qom.h"
 #include "target/arm/gtimer.h"
@@ -74,11 +85,26 @@
 #define FP4_USB_SPI         133
 #define FP4_UART9_BASE      0x0098c000
 #define FP4_UART9_SPI       356
+#define FP4_QUP0_STREAM     0x43
+#define FP4_QUP1_STREAM     0x4c3
 #define FP4_GCC_BASE        0x00100000
 #define FP4_PMIC_CORE_BASE  0x0c440000
 #define FP4_PMIC_WRITE_BASE 0x0c600000
 #define FP4_PMIC_READ_BASE  0x0e600000
+#define FP4_PMIC_IRQS_BASE  0x0e700000
+#define FP4_PMIC_PDC_PIN    1
+#define FP4_PDC_BASE        0x0b220000
 #define FP4_TLMM_BASE       0x0f100000
+#define FP4_SDHC_BASE       0x08804000
+#define FP4_SDHC_SPI        204
+#define FP4_SDHC_POWER_SPI  222
+#define FP4_NO_SD_CARD_GPIO 94
+/* As the default in msm_sdhci.c, without the 8-bit bus */
+#define FP4_SDHC_CAPABILITIES 0x3268c8b2
+#define FP4_TLMM_SPI        208
+#define FP4_TOUCH_ADDRESS   0x48
+#define FP4_TOUCH_RESET_GPIO 21
+#define FP4_TOUCH_IRQ_GPIO  22
 /* A special cable pulls it low, for XBL to enter the emergency mode (EDL) */
 #define FP4_NO_EDL_CABLE_GPIO 87
 #define FP4_CE_BAM_BASE     0x01dc4000
@@ -94,6 +120,14 @@
 #define FP4_GPU_SMMU_BANKS  8
 #define FP4_RPMH_BASE       0x18200000
 #define FP4_RPMH_SPI        3
+#define FP4_DISPLAY_RPMH_BASE 0x0af20000
+#define FP4_DISPLAY_RPMH_SPI 129
+#define FP4_DISPLAY_BASE    0x0ae00000
+#define FP4_DISPLAY_RSCC_BASE 0x0af30000
+#define FP4_DISPLAY_SPI     83
+#define FP4_DISPLAY_STREAM  0x800
+#define FP4_IPCC_BASE       0x00400000
+#define FP4_IPCC_SPI        228
 #define FP4_COMMAND_DB_BASE 0x80860000
 #define FP4_IMEM_BASE       0x14680000
 #define FP4_IMEM_SIZE       0x2e000
@@ -112,6 +146,7 @@
 /* Interrupts of the always-on processor, by what its firmware does on them */
 #define FP4_AOP_QTIMER_IRQ  108     /* And one more for each frame */
 #define FP4_AOP_MEMORY_IRQ  96
+#define FP4_AOP_IPCC_IRQ    20
 #define FP4_AOP_QTIMER_BASE 0x0b090000
 #define FP4_AOP_FRAME(n)    (0x0b0a0000 + (n) * 0x10000)
 #define FP4_AOP_NUM_FRAMES  2
@@ -141,6 +176,76 @@ static const struct {
     { 0x17c2d000, 14 },
 };
 
+static const struct {
+    const char *name;
+    hwaddr addr;
+    int spi;
+} fp4_i2c[] = {
+    /* The first two are in block QUP0, the others in QUP1 */
+    { "i2c0", 0x00880000, 601 },
+    { "i2c2", 0x00888000, 603 },
+    { "i2c6", 0x00980000, 353 },
+    { "i2c7", 0x00984000, 354 },
+    { "i2c8", 0x00988000, 355 },
+    { "i2c10", 0x00990000, 357 },
+};
+
+static const struct {
+    hwaddr addr;
+    int spi;
+    int unit;
+} fp4_camera[] = {
+    { 0x0ac48000, 469, SM7225_CAMERA_COMMANDS },
+    { 0x0acaf000, 465, SM7225_CAMERA_PICTURES },
+    { 0x0acb6000, 467, SM7225_CAMERA_PICTURES },
+    { 0x0acbd000, 718, SM7225_CAMERA_PICTURES },
+    { 0x0acc4000, 472, SM7225_CAMERA_PICTURES },
+    { 0x0ac6b000, 476, SM7225_CAMERA_MOTION },
+};
+
+/* Which interrupts the pins of the PDC are */
+static const struct {
+    int first_pin;
+    int first_spi;
+    int num;
+} fp4_pdc_spis[] = {
+    { 0, 480, 94 }, { 94, 609, 31 }, { 125, 63, 1 }, { 126, 655, 12 },
+    { 138, 139, 15 },
+};
+
+/* GPIOs that are also pins of the PDC, from pinctrl-sm6350.c in Linux */
+static const struct {
+    uint8_t gpio;
+    uint8_t pin;
+} fp4_pdc_gpios[] = {
+    { 3, 126 }, { 4, 151 }, { 7, 58 }, { 8, 113 }, { 9, 66 }, { 11, 106 },
+    { 12, 59 }, { 13, 112 }, { 16, 73 }, { 17, 74 }, { 18, 75 }, { 19, 76 },
+    { 21, 130 }, { 22, 96 }, { 23, 146 }, { 24, 114 }, { 25, 83 }, { 27, 84 },
+    { 28, 85 }, { 34, 147 }, { 35, 92 }, { 36, 93 }, { 37, 94 }, { 38, 68 },
+    { 48, 100 }, { 50, 57 }, { 51, 81 }, { 52, 80 }, { 53, 69 }, { 54, 71 },
+    { 55, 70 }, { 57, 152 }, { 58, 115 }, { 59, 116 }, { 60, 117 },
+    { 61, 118 }, { 62, 119 }, { 64, 121 }, { 66, 127 }, { 67, 128 },
+    { 69, 60 }, { 73, 78 }, { 78, 135 }, { 82, 138 }, { 83, 140 }, { 84, 141 },
+    { 85, 98 }, { 87, 88 }, { 88, 107 }, { 89, 109 }, { 90, 110 }, { 91, 111 },
+    { 92, 149 }, { 93, 101 }, { 94, 61 }, { 95, 65 }, { 96, 95 }, { 97, 72 },
+    { 98, 145 }, { 99, 150 }, { 100, 108 }, { 104, 129 }, { 107, 131 },
+    { 110, 132 }, { 112, 133 }, { 114, 134 }, { 116, 136 }, { 118, 137 },
+    { 122, 97 }, { 123, 99 }, { 124, 148 }, { 125, 82 }, { 128, 144 },
+    { 129, 86 }, { 131, 87 }, { 133, 142 }, { 134, 143 }, { 136, 102 },
+    { 137, 91 }, { 138, 77 }, { 139, 79 }, { 140, 90 }, { 142, 103 },
+    { 144, 105 }, { 147, 104 }, { 153, 120 }, { 155, 67 },
+};
+
+/* Interrupts of the context banks of the SMMU */
+static const struct {
+    int first_spi;
+    int num;
+} fp4_smmu_spis[] = {
+    { 95, 24 }, { 181, 12 }, { 315, 31 }, { 401, 13 },
+};
+
+#define FP4_BIG_MIDR        0x411fd0d0  /* Cortex-A77 r1p0 */
+
 /* Where the images of the bootloader and of TrustZone are loaded */
 static const struct {
     const char *name;
@@ -164,6 +269,65 @@ static int fp4_num_cpus(MachineState *machine)
 {
     return MIN(machine->smp.cpus, FP4_NUM_CPUS);
 }
+
+/* Registers of the cores that QEMU leaves out. All of them ignore writes. */
+#define FP4_CORE_REG(n, op1, m, op2, el) \
+    { .name = n, .state = ARM_CP_STATE_AA64, .opc0 = 3, .opc1 = op1, \
+      .crn = 15, .crm = m, .opc2 = op2, .access = PL ## el ## _RW, \
+      .type = ARM_CP_CONST }
+#define FP4_ERROR_REG(n, m, op2) \
+    { .name = n, .state = ARM_CP_STATE_AA64, .opc0 = 3, .opc1 = 0, \
+      .crn = 5, .crm = m, .opc2 = op2, .access = PL1_RW, \
+      .type = ARM_CP_CONST }
+
+/* Errors in caches. There are none. */
+static const ARMCPRegInfo fp4_error_regs[] = {
+    FP4_ERROR_REG("ERRSELR_EL1", 3, 1),
+    FP4_ERROR_REG("ERXFR_EL1", 4, 0),
+    FP4_ERROR_REG("ERXCTLR_EL1", 4, 1),
+    FP4_ERROR_REG("ERXSTATUS_EL1", 4, 2),
+    FP4_ERROR_REG("ERXADDR_EL1", 4, 3),
+    FP4_ERROR_REG("ERXMISC0_EL1", 5, 0),
+    FP4_ERROR_REG("ERXMISC1_EL1", 5, 1),
+};
+
+/* How a Cortex-A77 works inside, as in QEMU's similar Neoverse N1 */
+static const ARMCPRegInfo fp4_big_regs[] = {
+    FP4_CORE_REG("CPUACTLR_EL1", 0, 1, 0, 1),
+    FP4_CORE_REG("CPUACTLR2_EL1", 0, 1, 1, 1),
+    FP4_CORE_REG("CPUACTLR3_EL1", 0, 1, 2, 1),
+    FP4_CORE_REG("CPUECTLR_EL1", 0, 1, 4, 1),
+    FP4_CORE_REG("CPUPWRCTLR_EL1", 0, 2, 7, 1),
+    FP4_CORE_REG("CPUPSELR_EL3", 6, 8, 0, 3),
+    FP4_CORE_REG("CPUPCR_EL3", 6, 8, 1, 3),
+    FP4_CORE_REG("CPUPOR_EL3", 6, 8, 2, 3),
+    FP4_CORE_REG("CPUPMR_EL3", 6, 8, 3, 3),
+    /* The cache that all cores share */
+    FP4_CORE_REG("CLUSTERCFR_EL1", 0, 3, 0, 1),
+    FP4_CORE_REG("CLUSTERACTLR_EL1", 0, 3, 3, 1),
+    FP4_CORE_REG("CLUSTERECTLR_EL1", 0, 3, 4, 1),
+    FP4_CORE_REG("CLUSTERPWRCTLR_EL1", 0, 3, 5, 1),
+    /* TrustZone uses these, too. What they are is not known. */
+    FP4_CORE_REG("S3_0_C15_C4_4", 0, 4, 4, 1),
+    FP4_CORE_REG("S3_0_C15_C9_0", 0, 9, 0, 1),
+    FP4_CORE_REG("S3_3_C15_C0_0", 3, 0, 0, 1),
+    FP4_CORE_REG("S3_3_C15_C0_1", 3, 0, 1, 1),
+    FP4_CORE_REG("S3_3_C15_C0_2", 3, 0, 2, 1),
+    FP4_CORE_REG("S3_3_C15_C0_3", 3, 0, 3, 1),
+    FP4_CORE_REG("S3_3_C15_C2_0", 3, 2, 0, 1),
+    FP4_CORE_REG("S3_3_C15_C2_1", 3, 2, 1, 1),
+    FP4_CORE_REG("S3_3_C15_C2_5", 3, 2, 5, 1),
+    FP4_CORE_REG("S3_3_C15_C4_0", 3, 4, 0, 1),
+    FP4_CORE_REG("S3_3_C15_C4_1", 3, 4, 1, 1),
+    FP4_CORE_REG("S3_3_C15_C4_2", 3, 4, 2, 1),
+    FP4_CORE_REG("S3_3_C15_C9_6", 3, 9, 6, 1),
+    FP4_CORE_REG("S3_6_C15_C0_0", 6, 0, 0, 3),
+    FP4_CORE_REG("S3_6_C15_C0_1", 6, 0, 1, 3),
+    FP4_CORE_REG("S3_6_C15_C0_2", 6, 0, 2, 3),
+    FP4_CORE_REG("S3_6_C15_C1_0", 6, 1, 0, 3),
+    FP4_CORE_REG("S3_6_C15_C1_1", 6, 1, 1, 3),
+    FP4_CORE_REG("S3_6_C15_C1_2", 6, 1, 2, 3),
+};
 
 static void fp4_create_cpus(MachineState *machine, DeviceState **cpus)
 {
@@ -189,9 +353,13 @@ static void fp4_create_cpus(MachineState *machine, DeviceState **cpus)
         cpus[i] = DEVICE(object_new(types[big]));
         object_property_add_child(OBJECT(clusters[big]), "cpu[*]",
                                   OBJECT(cpus[i]));
+        if (big) {
+            qdev_prop_set_uint64(cpus[i], "midr", FP4_BIG_MIDR);
+        }
         /* The phone's device tree has its idle states in this format */
         ARM_CPU(cpus[i])->psci_extended_state = true;
         qdev_prop_set_uint64(cpus[i], "mp-affinity", i << ARM_AFF1_SHIFT);
+        qdev_prop_set_bit(cpus[i], "mp-has-threads", true);
         qdev_prop_set_uint64(cpus[i], "cntfrq", FP4_COUNTER_HZ);
         qdev_prop_set_bit(cpus[i], "has_el3", true);
         qdev_prop_set_bit(cpus[i], "has_el2", true);
@@ -202,11 +370,26 @@ static void fp4_create_cpus(MachineState *machine, DeviceState **cpus)
             qdev_prop_set_uint64(cpus[i], "rvbar", FP4_ROM_BASE);
         }
         qdev_realize_and_unref(cpus[i], NULL, &error_fatal);
+        define_arm_cp_regs(ARM_CPU(cpus[i]), fp4_error_regs);
+        if (big) {
+            define_arm_cp_regs(ARM_CPU(cpus[i]), fp4_big_regs);
+        }
     }
     for (int i = 0; i < ARRAY_SIZE(clusters); i++) {
         if (clusters[i]) {
             qdev_realize_and_unref(clusters[i], NULL, &error_fatal);
         }
+    }
+}
+
+/* TrustZone gave power to a core. The first has it from the start. */
+static void fp4_core_on(void *opaque, int n, int level)
+{
+    ARMCPU *cpu = ARM_CPU(qemu_get_cpu(n));
+
+    if (level && n) {
+        cpu->rvbar_prop = sm7225_other_core_vector(opaque);
+        arm_set_cpu_on_and_reset(arm_cpu_mp_affinity(cpu));
     }
 }
 
@@ -327,18 +510,66 @@ static DeviceState *fp4_create_aop(MachineState *machine)
     return dev;
 }
 
+static void fp4_create_i2c(MachineState *machine, DeviceState *gic,
+                           MemoryRegion *qup0_dma, MemoryRegion *qup1_dma)
+{
+    for (int i = 0; i < ARRAY_SIZE(fp4_i2c); i++) {
+        DeviceState *dev = qdev_new(TYPE_QCOM_GENI_I2C);
+
+        object_property_add_child(OBJECT(machine), fp4_i2c[i].name,
+                                  OBJECT(dev));
+        object_property_set_link(OBJECT(dev), "dma",
+                                 OBJECT(i < 2 ? qup0_dma : qup1_dma),
+                                 &error_abort);
+        sysbus_realize_and_unref(SYS_BUS_DEVICE(dev), &error_fatal);
+        sysbus_mmio_map(SYS_BUS_DEVICE(dev), 0, fp4_i2c[i].addr);
+        sysbus_connect_irq(SYS_BUS_DEVICE(dev), 0,
+                           qdev_get_gpio_in(gic, fp4_i2c[i].spi));
+    }
+}
+
+static void fp4_create_display(MachineState *machine, DeviceState *gic,
+                               MemoryRegion *dma)
+{
+    DeviceState *panel = qdev_new(TYPE_HX83112A_PANEL);
+    DeviceState *dev = qdev_new(TYPE_MSM_MDSS);
+
+    object_property_add_child(OBJECT(machine), "panel", OBJECT(panel));
+    qdev_realize_and_unref(panel, NULL, &error_fatal);
+
+    object_property_add_child(OBJECT(machine), "display", OBJECT(dev));
+    object_property_set_link(OBJECT(dev), "panel", OBJECT(panel),
+                             &error_abort);
+    object_property_set_link(OBJECT(dev), "dma-mr", OBJECT(dma), &error_abort);
+    qdev_prop_set_uint8(dev, "chip", MSM_MDSS_SM6350);
+    sysbus_realize_and_unref(SYS_BUS_DEVICE(dev), &error_fatal);
+    sysbus_mmio_map(SYS_BUS_DEVICE(dev), 0, FP4_DISPLAY_BASE);
+    sysbus_mmio_map(SYS_BUS_DEVICE(dev), 1, FP4_DISPLAY_RSCC_BASE);
+    sysbus_connect_irq(SYS_BUS_DEVICE(dev), 0,
+                       qdev_get_gpio_in(gic, FP4_DISPLAY_SPI));
+}
+
+static I2CBus *fp4_touch_bus(MachineState *machine)
+{
+    Object *obj = object_resolve_path_component(OBJECT(machine), "i2c8");
+
+    return QCOM_GENI_I2C(obj)->bus;
+}
+
 /*
- * Storage and USB, which are behind the SMMU. Returns the storage.
+ * Everything that is behind the SMMU. Returns the storage.
  * Logical units: -device ufs-lu,drive=<id>,lun=<number>
  * Protected memory (RPMB): -global qcom-ufs.rpmb=<id>, or it is new each time
  */
-static DeviceState *fp4_create_ufs_usb(MachineState *machine, DeviceState *gic,
-                                       DeviceState *pmic)
+static DeviceState *fp4_create_dma_devices(MachineState *machine,
+                                           DeviceState *gic, DeviceState *pmic)
 {
     DeviceState *smmu = qdev_new(TYPE_MSM_SMMU);
     DeviceState *ufs = qdev_new(TYPE_QCOM_UFS), *dev = ufs;
     SysBusDevice *sbd = SYS_BUS_DEVICE(dev);
-    MemoryRegion *stream, *usb_stream;
+    MemoryRegion *stream, *usb_stream, *qup0_stream, *qup1_stream;
+    MemoryRegion *display_stream;
+    int bank = 0;
     g_autofree char *serial = NULL;
 
     object_property_add_child(OBJECT(machine), "smmu", OBJECT(smmu));
@@ -349,8 +580,22 @@ static DeviceState *fp4_create_ufs_usb(MachineState *machine, DeviceState *gic,
                                  FP4_UFS_STREAM);
     usb_stream = msm_smmu_add_stream(MSM_SMMU(smmu), "fp4.usb-dma",
                                      FP4_USB_STREAM);
+    qup0_stream = msm_smmu_add_stream(MSM_SMMU(smmu), "fp4.qup0-dma",
+                                      FP4_QUP0_STREAM);
+    qup1_stream = msm_smmu_add_stream(MSM_SMMU(smmu), "fp4.qup1-dma",
+                                      FP4_QUP1_STREAM);
+    display_stream = msm_smmu_add_stream(MSM_SMMU(smmu), "fp4.display-dma",
+                                         FP4_DISPLAY_STREAM);
     sysbus_realize_and_unref(SYS_BUS_DEVICE(smmu), &error_fatal);
     sysbus_mmio_map(SYS_BUS_DEVICE(smmu), 0, FP4_SMMU_BASE);
+    for (int i = 0; i < ARRAY_SIZE(fp4_smmu_spis); i++) {
+        for (int j = 0; j < fp4_smmu_spis[i].num; j++) {
+            qdev_connect_gpio_out_named(smmu, "bank", bank++,
+                qdev_get_gpio_in(gic, fp4_smmu_spis[i].first_spi + j));
+        }
+    }
+    fp4_create_i2c(machine, gic, qup0_stream, qup1_stream);
+    fp4_create_display(machine, gic, display_stream);
 
     /* Nothing is behind that of the graphics processor yet */
     smmu = qdev_new(TYPE_MSM_SMMU);
@@ -427,12 +672,23 @@ static DeviceState *fp4_create_power(MachineState *machine, DeviceState *gic)
                            qdev_get_gpio_in(gic, FP4_RPMH_SPI + i));
     }
 
+    dev = qdev_new(TYPE_QCOM_RPMH);
+    object_property_add_child(OBJECT(machine), "display-rpmh", OBJECT(dev));
+    qdev_prop_set_uint32(dev, "num-drvs", 1);
+    qdev_prop_set_uint32(dev, "num-tcs", 2);
+    qdev_prop_set_uint32(dev, "tcs-base", 0x1c00);
+    sysbus_realize_and_unref(SYS_BUS_DEVICE(dev), &error_fatal);
+    sysbus_mmio_map(SYS_BUS_DEVICE(dev), 0, FP4_DISPLAY_RPMH_BASE);
+    sysbus_connect_irq(SYS_BUS_DEVICE(dev), 0,
+                       qdev_get_gpio_in(gic, FP4_DISPLAY_RPMH_SPI));
+
     dev = qdev_new(TYPE_QCOM_PMIC_ARB);
     object_property_add_child(OBJECT(machine), "pmic-arb", OBJECT(dev));
     sysbus_realize_and_unref(SYS_BUS_DEVICE(dev), &error_fatal);
     sysbus_mmio_map(SYS_BUS_DEVICE(dev), 0, FP4_PMIC_CORE_BASE);
     sysbus_mmio_map(SYS_BUS_DEVICE(dev), 1, FP4_PMIC_WRITE_BASE);
     sysbus_mmio_map(SYS_BUS_DEVICE(dev), 2, FP4_PMIC_READ_BASE);
+    sysbus_mmio_map(SYS_BUS_DEVICE(dev), 3, FP4_PMIC_IRQS_BASE);
 
     if (!machine->firmware) {
         db = qcom_rpmh_command_db(&size);
@@ -441,9 +697,32 @@ static DeviceState *fp4_create_power(MachineState *machine, DeviceState *gic)
     return dev;
 }
 
+static void fp4_create_pdc(DeviceState *gic, DeviceState *tlmm,
+                           DeviceState *pmic)
+{
+    DeviceState *dev = sysbus_create_simple(TYPE_QCOM_PDC, FP4_PDC_BASE, NULL);
+
+    for (int i = 0; i < ARRAY_SIZE(fp4_pdc_spis); i++) {
+        for (int j = 0; j < fp4_pdc_spis[i].num; j++) {
+            qdev_connect_gpio_out(dev, fp4_pdc_spis[i].first_pin + j,
+                qdev_get_gpio_in(gic, fp4_pdc_spis[i].first_spi + j));
+        }
+    }
+    for (int i = 0; i < ARRAY_SIZE(fp4_pdc_gpios); i++) {
+        /* This one is an output, to the touch controller */
+        if (fp4_pdc_gpios[i].gpio != FP4_TOUCH_RESET_GPIO) {
+            qdev_connect_gpio_out(tlmm, fp4_pdc_gpios[i].gpio,
+                qdev_get_gpio_in(dev, fp4_pdc_gpios[i].pin));
+        }
+    }
+    sysbus_connect_irq(SYS_BUS_DEVICE(pmic), 0,
+                       qdev_get_gpio_in(dev, FP4_PMIC_PDC_PIN));
+}
+
 static void fp4_init(MachineState *machine)
 {
     DeviceState *cpus[FP4_NUM_CPUS], *gic, *pmic, *ufs, *uart, *tlmm, *other;
+    DeviceState *sdhci, *ipcc, *dev;
 
     if (machine->ram_size > FP4_RAM_MAX) {
         error_report("RAM size above the maximum of 8 GiB");
@@ -453,11 +732,21 @@ static void fp4_init(MachineState *machine)
     gic = fp4_create_gic(machine, cpus);
     fp4_create_qtimer(machine, gic);
     pmic = fp4_create_power(machine, gic);
-    ufs = fp4_create_ufs_usb(machine, gic, pmic);
+    ufs = fp4_create_dma_devices(machine, gic, pmic);
     fp4_create_crypto(machine, gic);
     sysbus_create_simple(TYPE_SM6350_GCC, FP4_GCC_BASE, NULL);
-    tlmm = sysbus_create_simple(TYPE_SM6350_TLMM, FP4_TLMM_BASE, NULL);
+    tlmm = sysbus_create_simple(TYPE_SM6350_TLMM, FP4_TLMM_BASE,
+                                qdev_get_gpio_in(gic, FP4_TLMM_SPI));
+    fp4_create_pdc(gic, tlmm, pmic);
     qemu_irq_raise(qdev_get_gpio_in(tlmm, FP4_NO_EDL_CABLE_GPIO));
+
+    dev = DEVICE(i2c_slave_new(TYPE_HX83112A_TOUCH, FP4_TOUCH_ADDRESS));
+    object_property_add_child(OBJECT(machine), "touch", OBJECT(dev));
+    i2c_slave_realize_and_unref(I2C_SLAVE(dev), fp4_touch_bus(machine),
+                                &error_fatal);
+    qdev_connect_gpio_out(dev, 0, qdev_get_gpio_in(tlmm, FP4_TOUCH_IRQ_GPIO));
+    qdev_connect_gpio_out(tlmm, FP4_TOUCH_RESET_GPIO,
+                          qdev_get_gpio_in(dev, 0));
 
     uart = qdev_new(TYPE_QCOM_GENI_UART);
     object_property_add_child(OBJECT(machine), "uart9", OBJECT(uart));
@@ -467,12 +756,44 @@ static void fp4_init(MachineState *machine)
     sysbus_connect_irq(SYS_BUS_DEVICE(uart), 0,
                        qdev_get_gpio_in(gic, FP4_UART9_SPI));
 
+    /* SD card slot, empty */
+    sdhci = qdev_new(TYPE_MSM_SDHCI);
+    object_property_add_child(OBJECT(machine), "sd-slot", OBJECT(sdhci));
+    qdev_prop_set_bit(sdhci, "version5", true);
+    qdev_prop_set_uint64(sdhci, "capabilities", FP4_SDHC_CAPABILITIES);
+    sysbus_realize_and_unref(SYS_BUS_DEVICE(sdhci), &error_fatal);
+    sysbus_mmio_map(SYS_BUS_DEVICE(sdhci), 0, FP4_SDHC_BASE);
+    sysbus_connect_irq(SYS_BUS_DEVICE(sdhci), 0,
+                       qdev_get_gpio_in(gic, FP4_SDHC_SPI));
+    sysbus_connect_irq(SYS_BUS_DEVICE(sdhci), 1,
+                       qdev_get_gpio_in(gic, FP4_SDHC_POWER_SPI));
+    qemu_irq_raise(qdev_get_gpio_in(tlmm, FP4_NO_SD_CARD_GPIO));
+
+    for (int i = 0; i < ARRAY_SIZE(fp4_camera); i++) {
+        DeviceState *dev = qdev_new(TYPE_SM7225_CAMERA);
+
+        object_property_add_child(OBJECT(machine), "camera[*]", OBJECT(dev));
+        qdev_prop_set_uint8(dev, "unit", fp4_camera[i].unit);
+        sysbus_realize_and_unref(SYS_BUS_DEVICE(dev), &error_fatal);
+        sysbus_mmio_map(SYS_BUS_DEVICE(dev), 0, fp4_camera[i].addr);
+        sysbus_connect_irq(SYS_BUS_DEVICE(dev), 0,
+                           qdev_get_gpio_in(gic, fp4_camera[i].spi));
+    }
+
+    ipcc = sysbus_create_simple(TYPE_QCOM_IPCC, FP4_IPCC_BASE, NULL);
+    sysbus_connect_irq(SYS_BUS_DEVICE(ipcc), QCOM_IPCC_APPS,
+                       qdev_get_gpio_in(gic, FP4_IPCC_SPI));
+
     other = qdev_new(TYPE_SM7225_OTHER);
     object_property_add_child(OBJECT(machine), "other", OBJECT(other));
     qdev_prop_set_uint64(other, "ram-size", machine->ram_size);
     qdev_prop_set_bit(other, "rpmb-has-key", QCOM_UFS(ufs)->ufs.rpmb.key_set);
     sysbus_realize_and_unref(SYS_BUS_DEVICE(other), &error_fatal);
     sysbus_mmio_map_overlap(SYS_BUS_DEVICE(other), 0, 0, -1000);
+    for (int i = 0; machine->firmware && i < fp4_num_cpus(machine); i++) {
+        qdev_connect_gpio_out_named(other, "core-on", i,
+                                    qemu_allocate_irq(fp4_core_on, other, i));
+    }
     if (machine->firmware && machine->smp.cpus == FP4_NUM_ALL_CPUS) {
         DeviceState *aop = fp4_create_aop(machine);
 
@@ -480,6 +801,8 @@ static void fp4_init(MachineState *machine)
                                     qdev_get_gpio_in_named(aop, "start", 0));
         qdev_connect_gpio_out_named(other, "memory-done", 0,
                                     qdev_get_gpio_in(aop, FP4_AOP_MEMORY_IRQ));
+        sysbus_connect_irq(SYS_BUS_DEVICE(ipcc), QCOM_IPCC_AOP,
+                           qdev_get_gpio_in(aop, FP4_AOP_IPCC_IRQ));
     }
 
     for (int i = 0; i < ARRAY_SIZE(fp4_internal_ram); i++) {

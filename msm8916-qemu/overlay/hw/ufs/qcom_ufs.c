@@ -4,9 +4,11 @@
  * SPDX-License-Identifier: GPL-2.0-or-later
  *
  * QEMU's standard controller, plus the registers that Qualcomm added and the
- * PHY, which reports that it is ready once it is powered and started. The
- * encryption engine is missing. As in QEMU's controller, the state cannot be
- * saved.
+ * PHY, which reports that it is ready once it is powered and started. As in
+ * QEMU's controller, the state cannot be saved.
+ *
+ * The phone's Linux insists on the inline encryption engine. It is announced
+ * here, but it does not encrypt: requests that ask for it fail.
  *
  * Registers: drivers/ufs/host/ufs-qcom.h and
  * drivers/phy/qualcomm/phy-qcom-qmp-ufs.c in Linux.
@@ -24,6 +26,15 @@
 #define UFS_HW_VERSION          0xe4
 /* A guess: Linux names no version for this chip, only a PHY of that time */
 #define UFS_HW_VERSION_VALUE    0x30000000
+
+/*
+ * Inline encryption: AES-XTS with 256 bits for blocks of 4 KiB, and room for 32
+ * keys. Where they are and how many fit are guesses.
+ */
+#define UFS_CRYPTO_ALGORITHM    0x104
+#define UFS_CRYPTO_AES_XTS      (3 << 16 | 8 << 8 | 0)
+#define UFS_CRYPTO_KEYS         0x1000
+#define UFS_CRYPTO_CAPABILITY   ((UFS_CRYPTO_KEYS / 0x100) << 24 | 31 << 8 | 1)
 
 #define PHY_START               0xc00
 #define PHY_START_SERDES        BIT(0)
@@ -86,12 +97,53 @@ static const MemoryRegionOps ufs_phy_ops = {
     .valid.max_access_size = 4,
 };
 
+static uint64_t ufs_algorithm_read(void *opaque, hwaddr addr, unsigned size)
+{
+    return UFS_CRYPTO_AES_XTS;
+}
+
+static void ufs_algorithm_write(void *opaque, hwaddr addr, uint64_t val,
+                                unsigned size)
+{
+}
+
+static const MemoryRegionOps ufs_algorithm_ops = {
+    .read = ufs_algorithm_read,
+    .write = ufs_algorithm_write,
+    .endianness = DEVICE_LITTLE_ENDIAN,
+    .valid.min_access_size = 4,
+    .valid.max_access_size = 4,
+};
+
+/* Software cannot read keys back */
+static uint64_t ufs_keys_read(void *opaque, hwaddr addr, unsigned size)
+{
+    return 0;
+}
+
+static void ufs_keys_write(void *opaque, hwaddr addr, uint64_t val,
+                           unsigned size)
+{
+    QcomUfsState *s = opaque;
+
+    s->key_regs[addr / 4] = val;
+}
+
+static const MemoryRegionOps ufs_keys_ops = {
+    .read = ufs_keys_read,
+    .write = ufs_keys_write,
+    .endianness = DEVICE_LITTLE_ENDIAN,
+    .valid.min_access_size = 4,
+    .valid.max_access_size = 4,
+};
+
 static void qcom_ufs_reset_hold(Object *obj, ResetType type)
 {
     QcomUfsState *s = QCOM_UFS(obj);
 
     memset(s->vendor_regs, 0, sizeof(s->vendor_regs));
     memset(s->phy_regs, 0, sizeof(s->phy_regs));
+    memset(s->key_regs, 0, sizeof(s->key_regs));
 }
 
 static void qcom_ufs_realize(DeviceState *dev, Error **errp)
@@ -106,6 +158,8 @@ static void qcom_ufs_realize(DeviceState *dev, Error **errp)
     if (!ufs_realize(&s->ufs, dev, &s->dma_as, errp)) {
         return;
     }
+    s->ufs.reg.cap = FIELD_DP32(s->ufs.reg.cap, CAP, CS, 1);
+    s->ufs.reg.ccap = UFS_CRYPTO_CAPABILITY;
     memory_region_init_alias(&s->standard, OBJECT(dev), "standard",
                              &s->ufs.iomem, 0,
                              MIN(QCOM_UFS_SIZE,
@@ -123,6 +177,14 @@ static void qcom_ufs_init(Object *obj)
                           QCOM_UFS_VENDOR_SIZE);
     memory_region_add_subregion_overlap(&s->container, QCOM_UFS_VENDOR,
                                         &s->vendor, 1);
+    memory_region_init_io(&s->algorithm, obj, &ufs_algorithm_ops, s,
+                          "algorithm", 4);
+    memory_region_add_subregion_overlap(&s->container, UFS_CRYPTO_ALGORITHM,
+                                        &s->algorithm, 1);
+    memory_region_init_io(&s->keys, obj, &ufs_keys_ops, s, "keys",
+                          QCOM_UFS_KEYS_SIZE);
+    memory_region_add_subregion_overlap(&s->container, UFS_CRYPTO_KEYS,
+                                        &s->keys, 1);
     memory_region_init_io(&s->phy, obj, &ufs_phy_ops, s, "qcom-ufs-phy",
                           QCOM_UFS_PHY_SIZE);
     sysbus_init_mmio(sbd, &s->container);

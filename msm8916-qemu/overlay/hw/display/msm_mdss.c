@@ -1,12 +1,14 @@
 /*
- * Qualcomm MSM8916 display subsystem (MDP5 v1.6 and one DSI host)
+ * Qualcomm display subsystem (MDP5 or its successor SDE, and one DSI host)
  *
  * SPDX-License-Identifier: GPL-2.0-or-later
  *
- * Models one video-mode display: RGB source pipes, layer mixer 0 with alpha
+ * Models one video-mode display: source pipes, layer mixer 0 with alpha
  * blending, the timing engine of interface 1 with its vsync interrupt, and
  * DSI command transfers to and from the panel. Not modelled: YUV formats,
- * colour processing, writeback, the cursor and command-mode panels.
+ * compressed and tiled pictures, colour processing, writeback, the cursor,
+ * command-mode panels, DisplayPort and, on the SM6350, more than one picture
+ * for each pipe.
  *
  * Registers from Little Kernel (platform/msm_shared/mdp5.c, mipi_dsi.c) and
  * the Linux drivers (drivers/gpu/drm/msm).
@@ -47,14 +49,17 @@
 #define CTL_FLUSH               0x18
 #define CTL_START               0x1c
 #define CTL_SW_RESET            0x30
+#define CTL_LAYER0_EXT          0x40
+#define CTL_LAYER0_EXT2         0x70
 #define NUM_CTLS                5
 
 #define MDP_LM0                 0x45000
 #define LM_OUT_SIZE             0x04
 #define LM_BORDER_COLOR_0       0x08
-#define LM_BLEND(n)             (0x20 + (n) * 0x30)
+#define LM_BLEND0               0x20
 #define LM_BLEND_FG_ALPHA       0x04
 #define LM_BLEND_BG_ALPHA       0x08
+#define LM_BLEND_BOTH_ALPHAS    0x04    /* SDE */
 
 #define SSPP_SRC_SIZE           0x00
 #define SSPP_SRC_XY             0x08
@@ -80,28 +85,28 @@
 #define INTF_VSYNC_PERIOD_F0    0x00c
 #define INTF_FRAME_COUNT        0x0ac
 #define INTF_LINE_COUNT         0x0b0
+#define INTF_STATUS             0x26c
+
+/* Bus interface: a port reports idle in the high half once told to halt */
+#define VBIF_XIN_HALT_CTRL0     0x200
+#define VBIF_XIN_HALT_CTRL1     0x204
 
 /* DSI host */
-/* Bus interface: a port reports idle in the high half once told to halt */
-#define VBIF_XIN_HALT_CTRL0     0xc8200
-#define VBIF_XIN_HALT_CTRL1     0xc8204
-
-#define DSI_BASE                0x98000
-#define DSI_HW_VERSION          0x98000
-#define DSI_CTRL                0x98004
-#define DSI_STATUS              0x98008
-#define DSI_FIFO_STATUS         0x9800c
-#define DSI_DMA_CMD_OFFSET      0x98048
-#define DSI_DMA_CMD_LENGTH      0x9804c
-#define DSI_ACK_ERR_STATUS      0x98068
-#define DSI_RDBK_DATA0          0x9806c
-#define DSI_SW_TRIGGER          0x98090
-#define DSI_LANE_STATUS         0x980a8
-#define DSI_INT_CTRL            0x98110
-#define DSI_CLK_STATUS          0x98120
-#define DSI_RDBK_DATA_CTRL      0x981d0
-#define DSI_PLL_STATUS          0x983c0
-#define DSI_SW_TRIGGER_BTA      0x98094
+#define DSI_HW_VERSION          0x000
+#define DSI_CTRL                0x004
+#define DSI_STATUS              0x008
+#define DSI_FIFO_STATUS         0x00c
+#define DSI_DMA_CMD_OFFSET      0x048
+#define DSI_DMA_CMD_LENGTH      0x04c
+#define DSI_ACK_ERR_STATUS      0x068
+#define DSI_RDBK_DATA0          0x06c
+#define DSI_SW_TRIGGER          0x090
+#define DSI_SW_TRIGGER_BTA      0x094
+#define DSI_LANE_STATUS         0x0a8
+#define DSI_INT_CTRL            0x110
+#define DSI_CLK_STATUS          0x120
+#define DSI_RDBK_DATA_CTRL      0x1d0
+#define DSI_SIZE                0x400
 
 /* Interrupt sources, each followed by its mask bit */
 #define DSI_INT_CMD_DMA_DONE    BIT(0)
@@ -120,14 +125,76 @@
 
 #define MDSS_PIXEL_CLOCK_DEFAULT_HZ 60
 
-static const struct {
+/* Wrapper of the display's own power manager (RSCC), which only the SM6350 has */
+#define RSCC_CTRL               0x00
+#define RSCC_CTRL_POWER_DOWN    BIT(3)
+#define RSCC_POWER              0x24
+#define RSCC_POWER_IS_DOWN      BIT(12)
+
+typedef struct MdssPipe {
     uint32_t base;
-    uint8_t shift;      /* Field in CTL_LAYER0 */
-} mdss_pipes[] = {
-    { 0x05000, 0 },     /* VIG0 */
-    { 0x15000, 9 },     /* RGB0 */
-    { 0x17000, 12 },    /* RGB1 */
-    { 0x25000, 18 },    /* DMA0 */
+    /* Fields with the stage: three bits, and the fourth in another register */
+    uint32_t reg;
+    uint8_t shift;
+    uint32_t high_reg;      /* None if 0 */
+    uint8_t high_shift;
+} MdssPipe;
+
+static const MdssPipe msm8916_pipes[] = {
+    { 0x05000, CTL_LAYER0, 0 },     /* VIG0 */
+    { 0x15000, CTL_LAYER0, 9 },     /* RGB0 */
+    { 0x17000, CTL_LAYER0, 12 },    /* RGB1 */
+    { 0x25000, CTL_LAYER0, 18 },    /* DMA0 */
+};
+
+static const MdssPipe sm6350_pipes[] = {
+    { 0x05000, CTL_LAYER0, 0, CTL_LAYER0_EXT, 0 },          /* VIG0 */
+    { 0x25000, CTL_LAYER0, 18, CTL_LAYER0_EXT, 16 },        /* DMA0 */
+    { 0x27000, CTL_LAYER0, 21, CTL_LAYER0_EXT, 18 },        /* DMA1 */
+    { 0x29000, CTL_LAYER0_EXT2, 0, CTL_LAYER0_EXT2, 3 },    /* DMA2 */
+};
+
+struct MsmMdssChip {
+    uint32_t mmio_size;
+    uint32_t mdss_version;
+    uint32_t mdp_version;
+    uint32_t dsi_version;
+    uint32_t dsi_base;
+    uint32_t vbif_base;
+    uint32_t pll_locked;        /* Register whose bit 0 says so */
+    uint32_t blend_size;        /* Registers of each stage of the mixer */
+    bool both_alphas;           /* In one register */
+    uint32_t width, height;     /* Until software sets a size */
+    const MdssPipe *pipes;
+    unsigned num_pipes;
+};
+
+static const MsmMdssChip mdss_chips[MSM_MDSS_NUM_CHIPS] = {
+    [MSM_MDSS_MSM8916] = {
+        .mmio_size = MSM_MDSS_MMIO_SIZE,
+        .mdss_version = 0x10060000,
+        .mdp_version = 0x10060000,
+        .dsi_version = 0x10030001,
+        .dsi_base = 0x98000,
+        .vbif_base = 0xc8000,
+        .pll_locked = 0x983c0,
+        .blend_size = 0x30,
+        .width = 720, .height = 1280,
+        .pipes = msm8916_pipes, .num_pipes = ARRAY_SIZE(msm8916_pipes),
+    },
+    [MSM_MDSS_SM6350] = {
+        .mmio_size = 0xc0000,
+        .mdss_version = 0x60040000,
+        .mdp_version = 0x60040000,
+        .dsi_version = 0x20040000,
+        .dsi_base = 0x94000,
+        .vbif_base = 0xb0000,
+        .pll_locked = 0x94ba0,
+        .blend_size = 0x18,
+        .both_alphas = true,
+        .width = 1080, .height = 2340,
+        .pipes = sm6350_pipes, .num_pipes = ARRAY_SIZE(sm6350_pipes),
+    },
 };
 
 static uint32_t *mdss_reg(MsmMdssState *s, hwaddr addr)
@@ -135,9 +202,14 @@ static uint32_t *mdss_reg(MsmMdssState *s, hwaddr addr)
     return &s->regs[addr / 4];
 }
 
+static uint32_t *dsi_reg(MsmMdssState *s, hwaddr addr)
+{
+    return mdss_reg(s, s->chip->dsi_base + addr);
+}
+
 static void mdss_update_irq(MsmMdssState *s)
 {
-    uint32_t dsi = *mdss_reg(s, DSI_INT_CTRL);
+    uint32_t dsi = *dsi_reg(s, DSI_INT_CTRL);
     uint32_t status = 0;
 
     if (*mdss_reg(s, MDP_INTR_STATUS) & *mdss_reg(s, MDP_INTR_EN)) {
@@ -176,16 +248,30 @@ static void mdss_vsync(void *opaque)
     }
     s->frame_start = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL);
     *mdss_reg(s, MDP_INTR_STATUS) |= MDP_INTR_INTF1_VSYNC;
-    *mdss_reg(s, DSI_INT_CTRL) |= DSI_INT_VIDEO_DONE;
+    *dsi_reg(s, DSI_INT_CTRL) |= DSI_INT_VIDEO_DONE;
     mdss_update_irq(s);
     timer_mod(s->vsync, s->frame_start + NANOSECONDS_PER_SECOND /
                         MDSS_PIXEL_CLOCK_DEFAULT_HZ);
 }
 
+/* 0 if a pipe is not used, 1 for the lowest layer */
+static unsigned mdss_pipe_stage(MsmMdssState *s, int ctl, const MdssPipe *p)
+{
+    unsigned stage = extract32(*mdss_reg(s, MDP_CTL(ctl) + p->reg), p->shift,
+                               3);
+
+    if (p->high_reg) {
+        stage |= extract32(*mdss_reg(s, MDP_CTL(ctl) + p->high_reg),
+                           p->high_shift, 1) << 3;
+    }
+    return stage;
+}
+
 /* Double-buffered registers take effect here */
 static void mdss_flush(MsmMdssState *s, int ctl)
 {
-    uint32_t mix = *mdss_reg(s, MDP_CTL(ctl) + CTL_LAYER0);
+    uint32_t mix = *mdss_reg(s, MDP_CTL(ctl) + CTL_LAYER0) |
+                   *mdss_reg(s, MDP_CTL(ctl) + CTL_LAYER0_EXT2);
     uint32_t out = *mdss_reg(s, MDP_LM0 + LM_OUT_SIZE);
     unsigned n = 0;
 
@@ -198,13 +284,13 @@ static void mdss_flush(MsmMdssState *s, int ctl)
     s->border[0] = *mdss_reg(s, MDP_LM0 + LM_BORDER_COLOR_0);
     s->border[1] = *mdss_reg(s, MDP_LM0 + LM_BORDER_COLOR_0 + 4);
 
-    for (unsigned stage = 1; stage < 8; stage++) {
-        for (unsigned p = 0; p < ARRAY_SIZE(mdss_pipes); p++) {
-            uint32_t base = mdss_pipes[p].base;
+    for (unsigned stage = 1; stage < 16; stage++) {
+        for (unsigned p = 0; p < s->chip->num_pipes; p++) {
+            uint32_t base = s->chip->pipes[p].base;
             MsmMdssLayer *l = &s->layer[n];
 
             if (n == MSM_MDSS_MAX_LAYERS ||
-                extract32(mix, mdss_pipes[p].shift, 3) != stage) {
+                mdss_pipe_stage(s, ctl, &s->chip->pipes[p]) != stage) {
                 continue;
             }
             l->pipe = p;
@@ -223,11 +309,18 @@ static void mdss_flush(MsmMdssState *s, int ctl)
             }
             /* Stage 1 is the base layer; blending starts above it */
             if (stage > 1) {
-                uint32_t blend = MDP_LM0 + LM_BLEND(stage - 2);
+                uint32_t blend = MDP_LM0 + LM_BLEND0 +
+                                 (stage - 2) * s->chip->blend_size;
 
                 l->blend_op = *mdss_reg(s, blend);
                 l->fg_alpha = *mdss_reg(s, blend + LM_BLEND_FG_ALPHA);
                 l->bg_alpha = *mdss_reg(s, blend + LM_BLEND_BG_ALPHA);
+                if (s->chip->both_alphas) {
+                    uint32_t both = *mdss_reg(s, blend + LM_BLEND_BOTH_ALPHAS);
+
+                    l->fg_alpha = extract32(both, 16, 8);
+                    l->bg_alpha = extract32(both, 0, 8);
+                }
             } else {
                 l->blend_op = 0;
                 l->fg_alpha = 0xff;
@@ -678,26 +771,26 @@ static void dsi_receive(MsmMdssState *s, const uint8_t *data, unsigned len)
     pad = ROUND_UP(len, 4) - len;
     words = (len + pad) / 4;
     for (unsigned i = 0; i < 4; i++) {
-        *mdss_reg(s, DSI_RDBK_DATA0 + i * 4) = 0;
+        *dsi_reg(s, DSI_RDBK_DATA0 + i * 4) = 0;
     }
     /* Bytes enter at the bottom, so padding ends up in front */
     for (unsigned i = 0; i < len; i++) {
         unsigned pos = words * 4 - 1 - (pad + i);
-        uint32_t *reg = mdss_reg(s, DSI_RDBK_DATA0 + pos / 4 * 4);
+        uint32_t *reg = dsi_reg(s, DSI_RDBK_DATA0 + pos / 4 * 4);
 
         *reg |= (uint32_t)buf[i] << (pos % 4 * 8);
     }
-    *mdss_reg(s, DSI_RDBK_DATA_CTRL) =
-        deposit32(*mdss_reg(s, DSI_RDBK_DATA_CTRL), 16, 8, len);
+    *dsi_reg(s, DSI_RDBK_DATA_CTRL) =
+        deposit32(*dsi_reg(s, DSI_RDBK_DATA_CTRL), 16, 8, len);
 }
 
 static void dsi_send_commands(MsmMdssState *s)
 {
-    uint32_t len = MIN(*mdss_reg(s, DSI_DMA_CMD_LENGTH) & 0xffffff, 4096);
+    uint32_t len = MIN(*dsi_reg(s, DSI_DMA_CMD_LENGTH) & 0xffffff, 4096);
     g_autofree uint8_t *buf = g_malloc0(len + 4);
     uint32_t pos = 0;
 
-    dma_memory_read(&s->dma_as, *mdss_reg(s, DSI_DMA_CMD_OFFSET), buf, len,
+    dma_memory_read(&s->dma_as, *dsi_reg(s, DSI_DMA_CMD_OFFSET), buf, len,
                     MEMTXATTRS_UNSPECIFIED);
     while (s->panel && pos + 4 <= len) {
         const uint8_t *hdr = buf + pos;
@@ -723,7 +816,7 @@ static void dsi_send_commands(MsmMdssState *s)
                                                 hdr[0], reply, sizeof(reply));
 
             dsi_receive(s, reply, got);
-            *mdss_reg(s, DSI_INT_CTRL) |= DSI_INT_BTA_DONE;
+            *dsi_reg(s, DSI_INT_CTRL) |= DSI_INT_BTA_DONE;
             break;
         }
         }
@@ -732,7 +825,7 @@ static void dsi_send_commands(MsmMdssState *s)
         }
         pos += 4 + ROUND_UP(size, 4);
     }
-    *mdss_reg(s, DSI_INT_CTRL) |= DSI_INT_CMD_DMA_DONE;
+    *dsi_reg(s, DSI_INT_CTRL) |= DSI_INT_CMD_DMA_DONE;
 }
 
 static uint64_t mdss_read(void *opaque, hwaddr addr, unsigned size)
@@ -753,17 +846,59 @@ static uint64_t mdss_read(void *opaque, hwaddr addr, unsigned size)
         return muldiv64(now, MDSS_PIXEL_CLOCK_DEFAULT_HZ * (total / line),
                         NANOSECONDS_PER_SECOND) % (total / line);
     }
-    case VBIF_XIN_HALT_CTRL1:
+    case MDP_INTF1 + INTF_STATUS:
+        return mdss_scanning(s);
+    }
+    if (addr == s->chip->vbif_base + VBIF_XIN_HALT_CTRL1) {
         /* Lines are fetched all at once, so every port is always idle */
-        return 0xffff0000 | (*mdss_reg(s, VBIF_XIN_HALT_CTRL0) & 0xffff);
-    case DSI_FIFO_STATUS:
+        return 0xffff0000 |
+               (*mdss_reg(s, addr - VBIF_XIN_HALT_CTRL1 +
+                             VBIF_XIN_HALT_CTRL0) & 0xffff);
+    }
+    if (addr == s->chip->dsi_base + DSI_FIFO_STATUS) {
         return 0x11111000;      /* Every FIFO is empty */
-    case DSI_LANE_STATUS:
+    }
+    if (addr == s->chip->dsi_base + DSI_LANE_STATUS) {
         return 0x1f1f;          /* Lanes in stop state */
-    case DSI_PLL_STATUS:
-        return 1;               /* Locked */
+    }
+    if (addr == s->chip->pll_locked) {
+        return 1;
     }
     return *mdss_reg(s, addr);
+}
+
+/* Returns false for registers that only store */
+static bool dsi_write(MsmMdssState *s, hwaddr addr, uint32_t val)
+{
+    uint32_t *reg = dsi_reg(s, addr);
+
+    switch (addr) {
+    case DSI_HW_VERSION:
+    case DSI_STATUS:
+    case DSI_CLK_STATUS:
+        break;
+    case DSI_INT_CTRL:
+        *reg = (val & (DSI_INT_SOURCES << 1)) |
+               (*reg & DSI_INT_SOURCES & ~val);
+        break;
+    case DSI_SW_TRIGGER:
+        if (val & 1) {
+            dsi_send_commands(s);
+        }
+        break;
+    case DSI_SW_TRIGGER_BTA:
+        *dsi_reg(s, DSI_INT_CTRL) |= DSI_INT_BTA_DONE;
+        break;
+    case DSI_ACK_ERR_STATUS:
+        *reg &= ~val;
+        break;
+    case DSI_RDBK_DATA_CTRL:
+        *reg = val & 1 ? 0 : (val & 0xffff) | (*reg & 0xff0000);
+        break;
+    default:
+        return false;
+    }
+    return true;
 }
 
 static void mdss_write(void *opaque, hwaddr addr, uint64_t value, unsigned size)
@@ -777,9 +912,6 @@ static void mdss_write(void *opaque, hwaddr addr, uint64_t value, unsigned size)
     case MDSS_HW_INTR_STATUS:
     case MDP_HW_VERSION:
     case MDP_INTR_STATUS:
-    case DSI_HW_VERSION:
-    case DSI_STATUS:
-    case DSI_CLK_STATUS:
         return;
     case MDP_INTR_CLEAR:
         *mdss_reg(s, MDP_INTR_STATUS) &= ~val;
@@ -795,24 +927,6 @@ static void mdss_write(void *opaque, hwaddr addr, uint64_t value, unsigned size)
         }
         break;
     }
-    case DSI_INT_CTRL:
-        *reg = (val & (DSI_INT_SOURCES << 1)) |
-               (*reg & DSI_INT_SOURCES & ~val);
-        break;
-    case DSI_SW_TRIGGER:
-        if (val & 1) {
-            dsi_send_commands(s);
-        }
-        break;
-    case DSI_SW_TRIGGER_BTA:
-        *mdss_reg(s, DSI_INT_CTRL) |= DSI_INT_BTA_DONE;
-        break;
-    case DSI_ACK_ERR_STATUS:
-        *reg &= ~val;
-        break;
-    case DSI_RDBK_DATA_CTRL:
-        *reg = val & 1 ? 0 : (val & 0xffff) | (*reg & 0xff0000);
-        break;
     default:
         for (int i = 0; i < NUM_CTLS; i++) {
             if (addr == MDP_CTL(i) + CTL_FLUSH) {
@@ -824,17 +938,55 @@ static void mdss_write(void *opaque, hwaddr addr, uint64_t value, unsigned size)
                 return;
             }
         }
-        *reg = val;
+        if (addr < s->chip->dsi_base ||
+            addr >= s->chip->dsi_base + DSI_SIZE ||
+            !dsi_write(s, addr - s->chip->dsi_base, val)) {
+            *reg = val;
+        }
         break;
     }
     mdss_update_irq(s);
 }
 
+static uint64_t rscc_read(void *opaque, hwaddr addr, unsigned size)
+{
+    MsmMdssState *s = opaque;
+
+    if (addr == RSCC_POWER) {
+        return s->rscc[RSCC_CTRL / 4] & RSCC_CTRL_POWER_DOWN ?
+               RSCC_POWER_IS_DOWN : 0;
+    }
+    return s->rscc[addr / 4];
+}
+
+static void rscc_write(void *opaque, hwaddr addr, uint64_t value,
+                       unsigned size)
+{
+    MsmMdssState *s = opaque;
+
+    s->rscc[addr / 4] = value;
+}
+
+static const MemoryRegionOps rscc_ops = {
+    .read = rscc_read,
+    .write = rscc_write,
+    .endianness = DEVICE_LITTLE_ENDIAN,
+    .valid = {
+        .min_access_size = 4,
+        .max_access_size = 4,
+    },
+};
+
 static const MemoryRegionOps mdss_ops = {
     .read = mdss_read,
     .write = mdss_write,
     .endianness = DEVICE_LITTLE_ENDIAN,
+    /* The Fairphone 4's bootloader reads single bytes */
     .valid = {
+        .min_access_size = 1,
+        .max_access_size = 4,
+    },
+    .impl = {
         .min_access_size = 4,
         .max_access_size = 4,
     },
@@ -846,9 +998,10 @@ static void mdss_reset_hold(Object *obj, ResetType type)
 
     timer_del(s->vsync);
     memset(s->regs, 0, sizeof(s->regs));
-    *mdss_reg(s, MDSS_HW_VERSION) = 0x10060000;
-    *mdss_reg(s, MDP_HW_VERSION) = 0x10060000;
-    *mdss_reg(s, DSI_HW_VERSION) = 0x10030001;
+    memset(s->rscc, 0, sizeof(s->rscc));
+    *mdss_reg(s, MDSS_HW_VERSION) = s->chip->mdss_version;
+    *mdss_reg(s, MDP_HW_VERSION) = s->chip->mdp_version;
+    *dsi_reg(s, DSI_HW_VERSION) = s->chip->dsi_version;
     s->num_layers = 0;
     s->width = 0;
     s->height = 0;
@@ -860,10 +1013,16 @@ static void mdss_realize(DeviceState *dev, Error **errp)
 {
     MsmMdssState *s = MSM_MDSS(dev);
 
+    if (s->chip_id >= MSM_MDSS_NUM_CHIPS) {
+        error_setg(errp, "%s: unknown chip", TYPE_MSM_MDSS);
+        return;
+    }
+    s->chip = &mdss_chips[s->chip_id];
+    memory_region_set_size(&s->iomem, s->chip->mmio_size);
     address_space_init(&s->dma_as,
                        s->dma_mr ? s->dma_mr : get_system_memory(), "mdss");
     s->con = qemu_graphic_console_create(dev, 0, &mdss_gfx_ops, s);
-    qemu_console_resize(s->con, 720, 1280);
+    qemu_console_resize(s->con, s->chip->width, s->chip->height);
     if (s->frames_path) {
         int fd = qemu_open(s->frames_path, O_RDWR, errp);
         void *mem = MAP_FAILED;
@@ -914,6 +1073,9 @@ static void mdss_init(Object *obj)
     memory_region_init_io(&s->iomem, obj, &mdss_ops, s, TYPE_MSM_MDSS,
                           MSM_MDSS_MMIO_SIZE);
     sysbus_init_mmio(SYS_BUS_DEVICE(obj), &s->iomem);
+    memory_region_init_io(&s->rscc_iomem, obj, &rscc_ops, s, "rscc",
+                          MSM_MDSS_RSCC_SIZE);
+    sysbus_init_mmio(SYS_BUS_DEVICE(obj), &s->rscc_iomem);
     sysbus_init_irq(SYS_BUS_DEVICE(obj), &s->irq);
     s->vsync = timer_new_ns(QEMU_CLOCK_VIRTUAL, mdss_vsync, s);
     qemu_cond_init(&s->paint);
@@ -932,6 +1094,7 @@ static const Property mdss_properties[] = {
                      MsmDsiPanelState *),
     DEFINE_PROP_LINK("dma-mr", MsmMdssState, dma_mr, TYPE_MEMORY_REGION,
                      MemoryRegion *),
+    DEFINE_PROP_UINT8("chip", MsmMdssState, chip_id, MSM_MDSS_MSM8916),
     DEFINE_PROP_STRING("frames", MsmMdssState, frames_path),
 };
 
@@ -964,6 +1127,7 @@ static const VMStateDescription vmstate_mdss = {
     .minimum_version_id = 1,
     .fields = (const VMStateField[]) {
         VMSTATE_UINT32_ARRAY(regs, MsmMdssState, MSM_MDSS_MMIO_SIZE / 4),
+        VMSTATE_UINT32_ARRAY(rscc, MsmMdssState, MSM_MDSS_RSCC_SIZE / 4),
         VMSTATE_STRUCT_ARRAY(layer, MsmMdssState, MSM_MDSS_MAX_LAYERS, 1,
                              vmstate_mdss_layer, MsmMdssLayer),
         VMSTATE_UINT32(num_layers, MsmMdssState),
@@ -982,7 +1146,7 @@ static void mdss_class_init(ObjectClass *klass, const void *data)
     DeviceClass *dc = DEVICE_CLASS(klass);
     ResettableClass *rc = RESETTABLE_CLASS(klass);
 
-    dc->desc = "Qualcomm MSM8916 display subsystem";
+    dc->desc = "Qualcomm display subsystem";
     dc->realize = mdss_realize;
     dc->unrealize = mdss_unrealize;
     dc->vmsd = &vmstate_mdss;

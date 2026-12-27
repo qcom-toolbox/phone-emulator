@@ -35,12 +35,12 @@
 #define DRV_SEQUENCER       0x08
 #define DRV_SEQUENCER_VALUE (4 << 24 | 32 << 16 | 4 << 8 | 16)
 #define DRV_CONFIG          0x0c
-#define DRV_TCS_BASE        0xd00
-#define DRV_IRQ_ENABLE      (DRV_TCS_BASE + 0x00)
-#define DRV_IRQ_STATUS      (DRV_TCS_BASE + 0x04)
-#define DRV_IRQ_CLEAR       (DRV_TCS_BASE + 0x08)
+/* The next ones begin at the property "tcs-base" */
+#define DRV_IRQ_ENABLE      0x00
+#define DRV_IRQ_STATUS      0x04
+#define DRV_IRQ_CLEAR       0x08
 
-/* Registers of a TCS, relative to DRV_TCS_BASE */
+/* Registers of a TCS, relative to the same */
 #define TCS_SIZE            672
 #define TCS_CONTROL         0x14
 #define TCS_CONTROL_ENABLE  BIT(16)
@@ -62,14 +62,15 @@
 
 static void rpmh_update_irq(QcomRpmhState *s, unsigned drv)
 {
-    uint32_t enabled = s->regs[(drv * QCOM_RPMH_DRV_SIZE + DRV_IRQ_ENABLE) / 4];
+    uint32_t enabled = s->regs[(drv * QCOM_RPMH_DRV_SIZE + s->tcs_base +
+                                DRV_IRQ_ENABLE) / 4];
 
     qemu_set_irq(s->irq[drv], (s->irq_status[drv] & enabled) != 0);
 }
 
 static void rpmh_run(QcomRpmhState *s, unsigned drv, unsigned tcs)
 {
-    uint32_t *regs = &s->regs[(drv * QCOM_RPMH_DRV_SIZE + DRV_TCS_BASE +
+    uint32_t *regs = &s->regs[(drv * QCOM_RPMH_DRV_SIZE + s->tcs_base +
                                tcs * TCS_SIZE) / 4];
 
     for (unsigned i = 0; i < s->num_commands; i++) {
@@ -107,12 +108,13 @@ static uint64_t rpmh_read(void *opaque, hwaddr addr, unsigned size)
             val |= s->num_tcs << (6 * i);
         }
         return val;
-    case DRV_IRQ_STATUS:
+    }
+    if (offset == s->tcs_base + DRV_IRQ_STATUS) {
         return s->irq_status[drv];
     }
-    if (offset >= DRV_TCS_BASE &&
-        offset < DRV_TCS_BASE + s->num_tcs * TCS_SIZE &&
-        (offset - DRV_TCS_BASE) % TCS_SIZE == TCS_STATUS) {
+    if (offset >= s->tcs_base &&
+        offset < s->tcs_base + s->num_tcs * TCS_SIZE &&
+        (offset - s->tcs_base) % TCS_SIZE == TCS_STATUS) {
         return TCS_STATUS_IDLE;
     }
     return s->regs[addr / 4];
@@ -126,15 +128,15 @@ static void rpmh_write(void *opaque, hwaddr addr, uint64_t val, unsigned size)
     uint32_t old = s->regs[addr / 4];
     uint32_t start = TCS_CONTROL_ENABLE | TCS_CONTROL_TRIGGER;
 
-    if (offset == DRV_IRQ_CLEAR) {
+    if (offset == s->tcs_base + DRV_IRQ_CLEAR) {
         s->irq_status[drv] &= ~val;
     } else {
         s->regs[addr / 4] = val;
-        if (offset >= DRV_TCS_BASE &&
-            offset < DRV_TCS_BASE + s->num_tcs * TCS_SIZE &&
-            (offset - DRV_TCS_BASE) % TCS_SIZE == TCS_CONTROL &&
+        if (offset >= s->tcs_base &&
+            offset < s->tcs_base + s->num_tcs * TCS_SIZE &&
+            (offset - s->tcs_base) % TCS_SIZE == TCS_CONTROL &&
             (val & start) == start && (old & start) != start) {
-            rpmh_run(s, drv, (offset - DRV_TCS_BASE) / TCS_SIZE);
+            rpmh_run(s, drv, (offset - s->tcs_base) / TCS_SIZE);
         }
     }
     rpmh_update_irq(s, drv);
@@ -283,7 +285,9 @@ static void rpmh_realize(DeviceState *dev, Error **errp)
     QcomRpmhState *s = QCOM_RPMH(dev);
 
     if (!s->num_drvs || s->num_drvs > QCOM_RPMH_NUM_DRVS ||
-        s->num_tcs > MAX_TCS || s->num_commands > MAX_COMMANDS) {
+        s->num_tcs > MAX_TCS || s->tcs_base % 4 ||
+        s->tcs_base + (s->num_tcs + 1) * TCS_SIZE > QCOM_RPMH_DRV_SIZE ||
+        s->num_commands > MAX_COMMANDS) {
         error_setg(errp, "too many or no users, sets or commands");
         return;
     }
@@ -299,6 +303,7 @@ static const Property rpmh_properties[] = {
     DEFINE_PROP_UINT32("num-drvs", QcomRpmhState, num_drvs,
                        QCOM_RPMH_NUM_DRVS),
     DEFINE_PROP_UINT32("num-tcs", QcomRpmhState, num_tcs, 9),
+    DEFINE_PROP_UINT32("tcs-base", QcomRpmhState, tcs_base, 0xd00),
     DEFINE_PROP_UINT32("num-commands", QcomRpmhState, num_commands, 16),
 };
 

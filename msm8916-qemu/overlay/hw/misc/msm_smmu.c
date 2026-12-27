@@ -98,13 +98,16 @@ static uint32_t *smmu_bank_reg(MsmSmmuState *s, unsigned bank, uint32_t offset)
 
 static void smmu_update_irq(MsmSmmuState *s)
 {
-    bool level = false;
+    bool any = false;
 
     for (unsigned i = 0; i < s->num_banks; i++) {
-        level |= (*smmu_bank_reg(s, i, CB_FSR) & FSR_FAULTS) &&
-                 (*smmu_bank_reg(s, i, CB_SCTLR) & SCTLR_CFIE);
+        bool level = (*smmu_bank_reg(s, i, CB_FSR) & FSR_FAULTS) &&
+                     (*smmu_bank_reg(s, i, CB_SCTLR) & SCTLR_CFIE);
+
+        qemu_set_irq(s->bank_irq[i], level);
+        any |= level;
     }
-    qemu_set_irq(s->context_irq, level);
+    qemu_set_irq(s->context_irq, any);
 }
 
 static uint32_t smmu_read_desc(uint32_t addr)
@@ -437,7 +440,7 @@ static void smmu_realize(DeviceState *dev, Error **errp)
     uint64_t size = s->bank_offset + s->num_banks * BANK_SIZE;
 
     if (!is_power_of_2(s->bank_offset) || s->bank_offset < 2 * BANK_SIZE ||
-        !s->num_banks || s->num_banks > 128) {
+        !s->num_banks || s->num_banks > MSM_SMMU_MAX_BANKS) {
         error_setg(errp, "%s: impossible layout", TYPE_MSM_SMMU);
         return;
     }
@@ -450,7 +453,11 @@ static void smmu_realize(DeviceState *dev, Error **errp)
 
 static void smmu_init(Object *obj)
 {
-    sysbus_init_irq(SYS_BUS_DEVICE(obj), &MSM_SMMU(obj)->context_irq);
+    MsmSmmuState *s = MSM_SMMU(obj);
+
+    sysbus_init_irq(SYS_BUS_DEVICE(obj), &s->context_irq);
+    qdev_init_gpio_out_named(DEVICE(obj), s->bank_irq, "bank",
+                             MSM_SMMU_MAX_BANKS);
 }
 
 static void smmu_finalize(Object *obj)

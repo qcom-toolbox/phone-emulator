@@ -17,6 +17,7 @@ OBJECT_DECLARE_SIMPLE_TYPE(QcomUfsState, QCOM_UFS)
 #define QCOM_UFS_VENDOR         0xc0
 #define QCOM_UFS_VENDOR_SIZE    0x40
 #define QCOM_UFS_PHY_SIZE       0x1000
+#define QCOM_UFS_KEYS_SIZE      0x1000
 
 /*
  * MMIO region 0 is the controller, 1 the PHY. The link "dma" is the memory
@@ -32,8 +33,11 @@ struct QcomUfsState {
     MemoryRegion standard;      /* The part of QEMU's registers used here */
     MemoryRegion vendor;
     MemoryRegion phy;
+    MemoryRegion algorithm;
+    MemoryRegion keys;
     uint32_t vendor_regs[QCOM_UFS_VENDOR_SIZE / 4];
     uint32_t phy_regs[QCOM_UFS_PHY_SIZE / 4];
+    uint32_t key_regs[QCOM_UFS_KEYS_SIZE / 4];
 };
 
 #endif

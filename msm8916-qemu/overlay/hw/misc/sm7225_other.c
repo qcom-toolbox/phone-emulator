@@ -49,12 +49,11 @@ static const OtherRule other_rules[] = {
     { 0x00793004, 1, UINT32_MAX },
     { 0x00791140, BIT(25), UINT32_MAX },
     /*
-     * Which chip this is: 6012 is the SM6350 and SM7225, of version 1.0, and
-     * 163 the SM7225. Both are in tables of XBL, and the first is in the name
-     * of the file with the settings for its memory.
+     * Which chip this is: 6012 is the SM6350 and SM7225, of version 1.0. It is
+     * in a table of XBL, and in the name of the file with the settings for its
+     * memory. Another number, in sm6350_tlmm.c, tells the two apart.
      */
     { 0x01fc8000, 0x60120100, UINT32_MAX },
-    { 0x0f19e014, 0x163, UINT32_MAX },
     /* The clock of the memory has changed */
     { 0x09050008, 1, UINT32_MAX },
     /* PLLs of the processors: running, and the clock source has changed */
@@ -66,15 +65,24 @@ static const OtherRule other_rules[] = {
     { 0x18282084, BIT(30), UINT32_MAX },
     /* Of their speed controllers: a register, by its number, has its value */
     { 0x18290094, UINT32_MAX, UINT32_MAX },
+    { 0x18292094, UINT32_MAX, UINT32_MAX },
     { 0x18294094, UINT32_MAX, UINT32_MAX },
     /* The speed controllers themselves: running */
     { 0x18321700, BIT(31), UINT32_MAX },
     { 0x18323700, BIT(31), UINT32_MAX },
     { 0x18325700, BIT(31), UINT32_MAX },
-    /* Power of the graphics processor: on, unless bit 0 turns it off */
-    { 0x03d9100c, BIT(31), UINT32_MAX, .unless = BIT(0) },
-    /* And of the unit in front of it that translates addresses */
-    { 0x03d92004, BIT(31), UINT32_MAX, .unless = BIT(0) },
+    { 0x18325f00, BIT(31), UINT32_MAX },
+    /* Power of the neural network unit: on, unless bit 0 turns it off */
+    { 0x09981004, BIT(31), UINT32_MAX, .unless = BIT(0) },
+    /* Which cores the chip has: TrustZone only starts these */
+    { 0x17e00024, 0xff, UINT32_MAX },
+    /* Version of the camera, "Titan 170", and of its bus */
+    { 0x0ac40000, 0x00010700, UINT32_MAX },
+    { 0x0ac40004, 0x20000000, UINT32_MAX },
+    /* Encryption engine of the storage: version 3.1, whose number is a guess */
+    { 0x01d90008, 0x03010000, UINT32_MAX },
+    /* Units that can say that they need much current: all of them. A guess. */
+    { 0x01fed010, UINT32_MAX, UINT32_MAX },
     /* More that XBL waits for as it sets up clocks. What they are is not known */
     { 0x00ff0040, BIT(7), UINT32_MAX },
     { 0x088e7040, BIT(7), UINT32_MAX },
@@ -196,32 +204,117 @@ static const uint8_t maker_hash[] = {
 #define PDC_STEPS_VALUE     (64 << 16)
 
 /*
- * Clock controller of the display. As in the global one, all clocks, PLLs and
- * power domains follow at once, and none drives anything. Offsets as in
- * drivers/clk/qcom/dispcc-sm6350.c in Linux.
+ * Clock controllers of the display, the camera, the graphics processor and the
+ * video unit. As in the global one, all clocks, PLLs and power domains follow
+ * at once, and none drives anything. Offsets as in Linux: dispcc-sm6350.c,
+ * camcc-sm6350.c, gpucc-sm6350.c and videocc-sm6350.c in drivers/clk/qcom.
  */
-#define DISPCC_BASE         0x0af00000
-#define DISPCC_PLL          0x0000
 #define CLOCK_PLL_ON        BIT(2)      /* Out of reset */
 #define CLOCK_PLL_LOCKED    (BIT(31) | BIT(30))
 #define CLOCK_UPDATE        1u
 #define CLOCK_ENABLE        BIT(0)
 #define CLOCK_OFF           BIT(31)
+#define DOMAIN_OFF          BIT(0)
+#define DOMAIN_ON           BIT(31)
 
+static const uint32_t dispcc_plls[] = {
+    0x0000,
+};
+static const uint32_t dispcc_domains[] = {
+    0x1004,
+};
+static const uint32_t dispcc_gates[] = {
+    0x100c, 0x1010, 0x1018, 0x1020, 0x1028, 0x102c, 0x1030, 0x1034,
+    0x1038, 0x103c, 0x1040, 0x1044, 0x1048, 0x104c, 0x2004, 0x2008,
+    0x200c, 0x5004, 0x5008,
+};
 static const uint32_t dispcc_sources[] = {
-    0x1064, 0x107c, 0x1094, 0x10ac, 0x10c4, 0x10e0, 0x10f8, 0x1114, 0x112c,
-    0x1144, 0x115c,
+    0x1064, 0x107c, 0x1094, 0x10ac, 0x10c4, 0x10e0, 0x10f8, 0x1114,
+    0x112c, 0x1144, 0x115c,
 };
 
-/*
- * Gates, which report that they are off unless bit 0 is set, and the power
- * domain (the first), which reports that it is on unless bit 0 is set.
- */
-static const uint32_t dispcc_switches[] = {
-    0x1004, 0x100c, 0x1010, 0x1018, 0x1020, 0x1028, 0x102c, 0x1030, 0x1034,
-    0x1038, 0x103c, 0x1040, 0x1044, 0x1048, 0x104c, 0x2004, 0x2008, 0x200c,
-    0x5004, 0x5008,
+static const uint32_t camcc_plls[] = {
+    0x0000, 0x1000, 0x2000, 0x3000,
 };
+static const uint32_t camcc_domains[] = {
+    0x06004, 0x07004, 0x09004, 0x0a004, 0x0b004, 0x14004,
+};
+static const uint32_t camcc_gates[] = {
+    0x0401c, 0x0403c, 0x0405c, 0x0407c, 0x0409c, 0x0501c, 0x05020,
+    0x05040, 0x05044, 0x05064, 0x05068, 0x05088, 0x0508c, 0x06028,
+    0x06038, 0x06054, 0x06070, 0x07028, 0x07038, 0x0703c, 0x07040,
+    0x09028, 0x09038, 0x09054, 0x0907c, 0x09080, 0x0a028, 0x0a030,
+    0x0a04c, 0x0a054, 0x0a058, 0x0b024, 0x0b02c, 0x0b048, 0x0b050,
+    0x0b054, 0x0c01c, 0x0c03c, 0x0c044, 0x0d01c, 0x0e00c, 0x0e02c,
+    0x0e034, 0x0f01c, 0x1001c, 0x1101c, 0x12004, 0x13004, 0x1400c,
+    0x14010,
+};
+static const uint32_t camcc_sources[] = {
+    0x04004, 0x04024, 0x04044, 0x04064, 0x04084, 0x05004, 0x05028,
+    0x0504c, 0x05070, 0x06010, 0x0603c, 0x06058, 0x07010, 0x09010,
+    0x0903c, 0x09064, 0x0a010, 0x0a034, 0x0b00c, 0x0b030, 0x0c004,
+    0x0c024, 0x0d004, 0x0e014, 0x0f004, 0x10004, 0x11004,
+};
+
+static const uint32_t gpucc_plls[] = {
+    0x0000, 0x0100,
+};
+/* The second one is not in Linux. TrustZone uses it. */
+static const uint32_t gpucc_domains[] = {
+    0x100c, 0x2004, 0x106c,
+};
+static const uint32_t gpucc_gates[] = {
+    0x1004, 0x1054, 0x1058, 0x1060, 0x1064, 0x1078, 0x107c, 0x108c,
+    0x1098, 0x109c, 0x10a4, 0x10a8, 0x1164, 0x1168,
+};
+static const uint32_t gpucc_sources[] = {
+    0x101c, 0x1120,
+};
+
+static const uint32_t videocc_plls[] = {
+    0x0000,
+};
+static const uint32_t videocc_domains[] = {
+    0x2004, 0x3004,
+};
+static const uint32_t videocc_gates[] = {
+    0x2014, 0x3010, 0x5004, 0x7034, 0x8004, 0x800c, 0x801c,
+};
+static const uint32_t videocc_sources[] = {
+    0x1000, 0x701c,
+};
+
+#define CLOCK_LIST(name) name, ARRAY_SIZE(name)
+#define CLOCK_CONTROLLER(base, name) \
+    { base, CLOCK_LIST(name ## _plls), CLOCK_LIST(name ## _domains), \
+      CLOCK_LIST(name ## _gates), CLOCK_LIST(name ## _sources) }
+
+static const struct {
+    uint32_t base;
+    const uint32_t *plls;
+    size_t num_plls;
+    const uint32_t *domains;
+    size_t num_domains;
+    const uint32_t *gates;
+    size_t num_gates;
+    const uint32_t *sources;
+    size_t num_sources;
+} clock_controllers[] = {
+    CLOCK_CONTROLLER(0x0af00000, dispcc),
+    CLOCK_CONTROLLER(0x0ad00000, camcc),
+    CLOCK_CONTROLLER(0x03d90000, gpucc),
+    CLOCK_CONTROLLER(0x0aaf0000, videocc),
+};
+
+/* Temperature sensors, 16 in each of two units. All measure the same. */
+#define SENSORS_BASE(n)     (0x0c263000 + (n) * 0x2000)
+#define SENSORS_UNITS       2
+#define SENSORS_COUNT       16
+#define SENSORS_VALUE(n)    (0xa0 + (n) * 4)
+#define SENSORS_VALID       BIT(21)
+#define SENSORS_TENTHS      300     /* Of a degree Celsius */
+#define SENSORS_READY       0xe4
+#define SENSORS_READY_ALL   (BIT(3) | BIT(0))
 
 /*
  * Units that protect registers and memory from other parts of the chip (XPU).
@@ -581,6 +674,30 @@ static void memory_clock_write(Sm7225OtherState *s, uint32_t addr, uint32_t val)
 /* XBL's security part clears this to let the always-on processor run */
 #define AOP_RESET           0x0c2f002c
 
+/*
+ * The cores. TrustZone starts the others like the hardware would: it says
+ * where they begin (a quarter of the address), and gives them power in steps.
+ * Only the last step counts here.
+ */
+#define CORE_VECTOR         0x17e00014
+#define CORE_POWER(n)       (0x18000020 + (n) * 0x10000)
+#define CORE_POWER_UP       BIT(14)
+
+uint64_t sm7225_other_core_vector(Sm7225OtherState *s)
+{
+    return (other_stored(s, CORE_VECTOR) |
+            (uint64_t)other_stored(s, CORE_VECTOR + 4) << 32) << 2;
+}
+
+static void core_power(Sm7225OtherState *s, uint32_t addr, uint32_t val)
+{
+    for (int i = 0; i < SM7225_NUM_CORES; i++) {
+        if (addr == CORE_POWER(i)) {
+            qemu_set_irq(s->core_on[i], !!(val & CORE_POWER_UP));
+        }
+    }
+}
+
 static uint64_t other_read(void *opaque, hwaddr addr, unsigned size)
 {
     Sm7225OtherState *s = opaque;
@@ -623,6 +740,7 @@ static void other_write(void *opaque, hwaddr addr, uint64_t val, unsigned size)
     xpu_update(s, word, val);
     memory_start(s, word);
     memory_clock_write(s, word, val);
+    core_power(s, word, val);
     if (word == AOP_RESET) {
         qemu_set_irq(s->aop_start, !(val & 1));
     }
@@ -642,6 +760,29 @@ static void other_add_rule(Sm7225OtherState *s, const OtherRule *rule)
 {
     g_hash_table_insert(s->rules, GUINT_TO_POINTER(rule->addr),
                         g_memdup2(rule, sizeof(*rule)));
+}
+
+static void other_add_clocks(Sm7225OtherState *s, int n)
+{
+    typeof(&clock_controllers[0]) c = &clock_controllers[n];
+
+    for (int i = 0; i < c->num_plls; i++) {
+        other_add_rule(s, &(OtherRule) { c->base + c->plls[i],
+                                         CLOCK_PLL_LOCKED, UINT32_MAX,
+                                         .when = CLOCK_PLL_ON });
+    }
+    for (int i = 0; i < c->num_domains; i++) {
+        other_add_rule(s, &(OtherRule) { c->base + c->domains[i], DOMAIN_ON,
+                                         UINT32_MAX, .unless = DOMAIN_OFF });
+    }
+    for (int i = 0; i < c->num_gates; i++) {
+        other_add_rule(s, &(OtherRule) { c->base + c->gates[i], CLOCK_OFF,
+                                         UINT32_MAX, .unless = CLOCK_ENABLE });
+    }
+    for (int i = 0; i < c->num_sources; i++) {
+        other_add_rule(s, &(OtherRule) { c->base + c->sources[i],
+                                         .and = UINT32_MAX & ~CLOCK_UPDATE });
+    }
 }
 
 static void other_realize(DeviceState *dev, Error **errp)
@@ -675,6 +816,15 @@ static void other_realize(DeviceState *dev, Error **errp)
         other_add_rule(s, &(OtherRule) { vmidmt_bases[i] + VMIDMT_IDR1,
                                          VMIDMT_IDR1_VALUE, UINT32_MAX });
     }
+    for (int i = 0; i < SENSORS_UNITS; i++) {
+        for (int j = 0; j < SENSORS_COUNT; j++) {
+            other_add_rule(s, &(OtherRule) {
+                SENSORS_BASE(i) + SENSORS_VALUE(j),
+                SENSORS_VALID | SENSORS_TENTHS, UINT32_MAX });
+        }
+        other_add_rule(s, &(OtherRule) { SENSORS_BASE(i) + SENSORS_READY,
+                                         SENSORS_READY_ALL, UINT32_MAX });
+    }
     other_add_rule(s, &(OtherRule) { FUSES_SECURE_BOOT, FUSES_SECURE_BOOT_ON,
                                      UINT32_MAX });
     other_add_rule(s, &(OtherRule) { FUSES_MAKER_KEY, FUSES_MAKER_KEY_SET,
@@ -699,17 +849,8 @@ static void other_realize(DeviceState *dev, Error **errp)
         other_add_rule(s, &(OtherRule) { PDC_BASE(i) + PDC_STEPS,
                                          PDC_STEPS_VALUE, UINT32_MAX });
     }
-    other_add_rule(s, &(OtherRule) { DISPCC_BASE + DISPCC_PLL,
-                                     CLOCK_PLL_LOCKED, UINT32_MAX,
-                                     .when = CLOCK_PLL_ON });
-    for (int i = 0; i < ARRAY_SIZE(dispcc_sources); i++) {
-        other_add_rule(s, &(OtherRule) { DISPCC_BASE + dispcc_sources[i],
-                                         .and = UINT32_MAX & ~CLOCK_UPDATE });
-    }
-    for (int i = 0; i < ARRAY_SIZE(dispcc_switches); i++) {
-        other_add_rule(s, &(OtherRule) { DISPCC_BASE + dispcc_switches[i],
-                                         CLOCK_OFF, UINT32_MAX,
-                                         .unless = CLOCK_ENABLE });
+    for (int i = 0; i < ARRAY_SIZE(clock_controllers); i++) {
+        other_add_clocks(s, i);
     }
     for (int i = 0; i < ARRAY_SIZE(memory_updates); i++) {
         other_add_rule(s, &(OtherRule) { memory_updates[i], .and = ~1 });
@@ -782,6 +923,8 @@ static void other_init(Object *obj)
     sysbus_init_mmio(SYS_BUS_DEVICE(obj), &s->iomem);
     qdev_init_gpio_out_named(DEVICE(obj), &s->aop_start, "aop-start", 1);
     qdev_init_gpio_out_named(DEVICE(obj), &s->memory_done, "memory-done", 1);
+    qdev_init_gpio_out_named(DEVICE(obj), s->core_on, "core-on",
+                             SM7225_NUM_CORES);
 }
 
 static void other_finalize(Object *obj)

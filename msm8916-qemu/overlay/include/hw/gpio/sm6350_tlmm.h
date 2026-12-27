@@ -20,9 +20,13 @@ struct Sm6350TlmmState {
     SysBusDevice parent_obj;
 
     MemoryRegion iomem;
+    qemu_irq irq;
+    /* Follow the pins */
+    qemu_irq out[SM6350_TLMM_NUM_GPIOS];
     uint32_t regs[SM6350_TLMM_SIZE / 4];
     bool driven[SM6350_TLMM_NUM_GPIOS]; /* By the board, to ... */
     bool level[SM6350_TLMM_NUM_GPIOS];  /* ... this */
+    bool is_high[SM6350_TLMM_NUM_GPIOS];
 };
 
 #endif

@@ -1,5 +1,5 @@
 /*
- * Qualcomm MSM8916 display subsystem (MDP5 v1.6 and one DSI host)
+ * Qualcomm display subsystem (MDP5 or its successor SDE, and one DSI host)
  *
  * SPDX-License-Identifier: GPL-2.0-or-later
  */
@@ -18,7 +18,17 @@
 OBJECT_DECLARE_SIMPLE_TYPE(MsmMdssState, MSM_MDSS)
 
 #define MSM_MDSS_MMIO_SIZE      0xcb000
+#define MSM_MDSS_RSCC_SIZE      0x1000
 #define MSM_MDSS_MAX_LAYERS 4
+
+/* For property "chip" */
+enum {
+    MSM_MDSS_MSM8916,       /* MDP5 v1.6 */
+    MSM_MDSS_SM6350,        /* SDE v6.4 */
+    MSM_MDSS_NUM_CHIPS
+};
+
+typedef struct MsmMdssChip MsmMdssChip;
 
 /* One hardware pipe as it was when the guest last hit "flush" */
 typedef struct MsmMdssLayer {
@@ -52,10 +62,14 @@ typedef struct MsmMdssFrames {
 
 #define MSM_MDSS_FRAMES_SIZE    (8 * MiB)
 
+/* MMIO region 0 is the display, 1 the wrapper of its power manager */
 struct MsmMdssState {
     SysBusDevice parent_obj;
 
+    uint8_t chip_id;
+    const MsmMdssChip *chip;
     MemoryRegion iomem;
+    MemoryRegion rscc_iomem;
     qemu_irq irq;
     QemuConsole *con;
     QEMUTimer *vsync;
@@ -64,6 +78,7 @@ struct MsmMdssState {
     AddressSpace dma_as;
 
     uint32_t regs[MSM_MDSS_MMIO_SIZE / 4];
+    uint32_t rscc[MSM_MDSS_RSCC_SIZE / 4];
     MsmMdssLayer layer[MSM_MDSS_MAX_LAYERS];
     uint32_t num_layers;
     uint32_t width;

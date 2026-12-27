@@ -83,12 +83,19 @@ config FAIRPHONE4
     select ARM_V7M
     select QCOM_BAM
     select QCOM_DWC3_UDC
+    select HX83112A
+    select MSM_MDSS
+    select QCOM_GENI_I2C
     select QCOM_GENI_UART
+    select QCOM_IPCC
+    select QCOM_PDC
     select QCOM_PMIC_ARB
     select QCOM_RPMH
     select QCOM_UFS
+    select MSM_SDHCI
     select SM6350_GCC
     select SM6350_TLMM
+    select SM7225_CAMERA
     select SM7225_OTHER
     select QCOM_PKA
     select UNIMP'
@@ -105,6 +112,8 @@ device hw/display MSM_MDSS "'msm_mdss.c', 'msm_dsi_panel.c'"
 device hw/display MSM_A3XX "'msm_a3xx.c', 'msm_a3xx_draw.c', 'msm_a3xx_shader.c', 'msm_a3xx_texture.c'"
 device hw/dma QCOM_BAM "'qcom_bam.c'"
 device hw/i2c MSM_QUP_I2C "'msm_qup_i2c.c'" I2C
+device hw/i2c QCOM_GENI_I2C "'qcom_geni_i2c.c'" I2C
+device hw/input HX83112A "'hx83112a.c'" I2C
 device hw/input FT6436 "'ft6436.c'" I2C
 add hw/misc/Kconfig 'config LIVE_PROPERTY' '
 config LIVE_PROPERTY
@@ -119,10 +128,13 @@ device hw/misc MSM8916_RPM "'msm8916_rpm.c'"
 device hw/misc MSM_CE "'msm_ce.c'"
 device hw/gpio SM6350_TLMM "'sm6350_tlmm.c'"
 device hw/gpio MSM8916_TLMM "'msm8916_tlmm.c'"
+device hw/misc QCOM_PDC "'qcom_pdc.c'"
+device hw/misc QCOM_IPCC "'qcom_ipcc.c'"
 device hw/misc QCOM_PKA "'qcom_pka.c'"
 device hw/misc QCOM_PMIC_ARB "'qcom_pmic_arb.c'"
 device hw/misc QCOM_RPMH "'qcom_rpmh.c'"
 device hw/misc SM6350_GCC "'sm6350_gcc.c'"
+device hw/misc SM7225_CAMERA "'sm7225_camera.c'"
 device hw/misc SM7225_OTHER "'sm7225_other.c'"
 device hw/misc MSM8916_GCC "'msm8916_gcc.c'"
 device hw/misc MSM8916_MPM "'msm8916_mpm.c'"

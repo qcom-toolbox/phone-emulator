@@ -77,8 +77,16 @@
 #define MCI_PROGDONE            BIT(23)
 #define MCI_FIFO_HALF_SIZE      32
 
-/* The exact minor version is not confirmed */
+/* The exact minor versions are not confirmed */
 #define MCI_VERSION             0x10000034
+#define MCI_VERSION_5           0x1000006b
+
+/* Where version 5 has the registers; the others are at vendor registers */
+#define V5_VENDOR               0x200
+#define V5_PWRCTL_STATUS        0x240
+#define V5_PWRCTL_CTL           0x24c
+#define V5_DLL_CONFIG_2         0x254
+#define V5_VERSION              0x318
 
 #define PWR_BUS_OFF             BIT(0)
 #define PWR_BUS_ON              BIT(1)
@@ -225,7 +233,7 @@ static uint64_t msm_sdhci_core_read(MsmSdhciState *s, hwaddr addr)
 {
     switch (addr) {
     case CORE_MCI_VERSION:
-        return MCI_VERSION;
+        return s->version5 ? MCI_VERSION_5 : MCI_VERSION;
     case CORE_PWRCTL_STATUS:
         return s->pwr_status;
     case CORE_PWRCTL_CLEAR:
@@ -351,12 +359,39 @@ static void msm_sdhci_std_write(MsmSdhciState *s, hwaddr addr, uint64_t value,
     }
 }
 
+/* Where a register of version 5 is in the older layout, or false */
+static bool msm_sdhci_v5_address(hwaddr *addr)
+{
+    hwaddr rest = *addr & 3, reg = *addr & ~3;
+
+    if (reg < MSM_SDHCI_STD_SIZE) {
+        reg += MSM_SDHCI_CORE_SIZE;
+    } else if (reg >= V5_PWRCTL_STATUS && reg <= V5_PWRCTL_CTL) {
+        reg += CORE_PWRCTL_STATUS - V5_PWRCTL_STATUS;
+    } else if (reg == V5_VERSION) {
+        reg = CORE_MCI_VERSION;
+    } else if (reg >= V5_VENDOR && reg < V5_VENDOR + MSM_SDHCI_VENDOR_SIZE) {
+        if (reg == V5_DLL_CONFIG_2) {
+            reg = V5_VENDOR + VENDOR_DLL_CONFIG_2;
+        }
+        reg += MSM_SDHCI_CORE_SIZE + MSM_SDHCI_STD_SIZE - V5_VENDOR;
+    } else {
+        return false;
+    }
+    *addr = reg + rest;
+    return true;
+}
+
 static MemTxResult msm_sdhci_read(void *opaque, hwaddr addr, uint64_t *data,
                                   unsigned size, MemTxAttrs attrs)
 {
     MsmSdhciState *s = opaque;
     uint64_t val;
 
+    if (s->version5 && !msm_sdhci_v5_address(&addr)) {
+        *data = 0;
+        return MEMTX_OK;
+    }
     if (addr >= MSM_SDHCI_CORE_SIZE &&
         addr < MSM_SDHCI_CORE_SIZE + MSM_SDHCI_STD_SIZE) {
         return memory_region_dispatch_read(&s->sdhci.iomem,
@@ -378,6 +413,9 @@ static MemTxResult msm_sdhci_write(void *opaque, hwaddr addr, uint64_t value,
 {
     MsmSdhciState *s = opaque;
 
+    if (s->version5 && !msm_sdhci_v5_address(&addr)) {
+        return MEMTX_OK;
+    }
     if (addr >= MSM_SDHCI_CORE_SIZE &&
         addr < MSM_SDHCI_CORE_SIZE + MSM_SDHCI_STD_SIZE) {
         msm_sdhci_std_write(s, addr - MSM_SDHCI_CORE_SIZE, value, size, attrs);
@@ -439,13 +477,19 @@ static void msm_sdhci_realize(DeviceState *dev, Error **errp)
     SysBusDevice *sbd = SYS_BUS_DEVICE(dev);
 
     qdev_prop_set_uint8(DEVICE(&s->sdhci), "sd-spec-version", 3);
-    qdev_prop_set_uint64(DEVICE(&s->sdhci), "capareg", SDHCI_CAPABILITIES);
+    qdev_prop_set_uint64(DEVICE(&s->sdhci), "capareg", s->capabilities);
     if (!sysbus_realize(SYS_BUS_DEVICE(&s->sdhci), errp)) {
         return;
     }
     sysbus_pass_irq(sbd, SYS_BUS_DEVICE(&s->sdhci));
     sysbus_init_irq(sbd, &s->pwr_irq);
 }
+
+static const Property msm_sdhci_properties[] = {
+    DEFINE_PROP_BOOL("version5", MsmSdhciState, version5, false),
+    DEFINE_PROP_UINT64("capabilities", MsmSdhciState, capabilities,
+                       SDHCI_CAPABILITIES),
+};
 
 static const VMStateDescription vmstate_msm_sdhci = {
     .name = TYPE_MSM_SDHCI,
@@ -470,6 +514,7 @@ static void msm_sdhci_class_init(ObjectClass *klass, const void *data)
     dc->desc = "Qualcomm SDCC4 SD/eMMC controller";
     dc->realize = msm_sdhci_realize;
     dc->vmsd = &vmstate_msm_sdhci;
+    device_class_set_props(dc, msm_sdhci_properties);
     rc->phases.hold = msm_sdhci_reset_hold;
 }
 

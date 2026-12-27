@@ -135,6 +135,42 @@ static void nt35521_class_init(ObjectClass *klass, const void *data)
     pc->read = nt35521_read;
 }
 
+/* Himax HX83112A driver chip, 1080x2340 AUO glass; hx83112a.c has its touch */
+static void hx83112a_write(MsmDsiPanelState *panel, const uint8_t *data,
+                           unsigned len)
+{
+}
+
+static unsigned hx83112a_read(MsmDsiPanelState *panel, uint8_t cmd,
+                              uint8_t *data, unsigned max)
+{
+    data[0] = cmd != DCS_GET_POWER_MODE ? 0 :
+              0x80 | panel->awake << 4 | 1 << 3 | panel->display_on << 2;
+    return 1;
+}
+
+static const VMStateDescription vmstate_hx83112a = {
+    .name = TYPE_HX83112A_PANEL,
+    .version_id = 1,
+    .minimum_version_id = 1,
+    .fields = (const VMStateField[]) {
+        VMSTATE_BOOL(awake, MsmDsiPanelState),
+        VMSTATE_BOOL(display_on, MsmDsiPanelState),
+        VMSTATE_END_OF_LIST()
+    }
+};
+
+static void hx83112a_class_init(ObjectClass *klass, const void *data)
+{
+    DeviceClass *dc = DEVICE_CLASS(klass);
+    MsmDsiPanelClass *pc = MSM_DSI_PANEL_CLASS(klass);
+
+    dc->desc = "Himax HX83112A 1080x2340 DSI panel";
+    dc->vmsd = &vmstate_hx83112a;
+    pc->write = hx83112a_write;
+    pc->read = hx83112a_read;
+}
+
 static const TypeInfo msm_dsi_panel_types[] = {
     {
         .name = TYPE_MSM_DSI_PANEL,
@@ -149,6 +185,11 @@ static const TypeInfo msm_dsi_panel_types[] = {
         .parent = TYPE_MSM_DSI_PANEL,
         .instance_size = sizeof(Nt35521State),
         .class_init = nt35521_class_init,
+    },
+    {
+        .name = TYPE_HX83112A_PANEL,
+        .parent = TYPE_MSM_DSI_PANEL,
+        .class_init = hx83112a_class_init,
     },
 };
 

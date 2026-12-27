@@ -14,6 +14,7 @@
 OBJECT_DECLARE_SIMPLE_TYPE(Sm7225OtherState, SM7225_OTHER)
 
 #define SM7225_OTHER_SIZE   0x80000000ULL
+#define SM7225_NUM_CORES    8
 
 struct Sm7225OtherState {
     SysBusDevice parent_obj;
@@ -21,6 +22,7 @@ struct Sm7225OtherState {
     MemoryRegion iomem;
     qemu_irq aop_start;
     qemu_irq memory_done;   /* For the always-on processor */
+    qemu_irq core_on[SM7225_NUM_CORES];
     uint64_t ram_size;      /* What the memory chips say */
     uint32_t oscillator;    /* What that of the memory chips counted last */
     bool rpmb_has_key;      /* The storage had one from the start */
@@ -30,5 +32,8 @@ struct Sm7225OtherState {
     GHashTable *rules;
     GHashTable *seen;       /* Accesses that were logged already */
 };
+
+/* Where a core starts that gets power */
+uint64_t sm7225_other_core_vector(Sm7225OtherState *s);
 
 #endif

@@ -8,9 +8,9 @@
  * the Fairphone 4: PM6350, PM7250B, PM6150L and PMK8350. They identify
  * themselves and store what software writes, but do little with it: supplies
  * say that they are on, the ADC gives fixed values, and a clock counts seconds.
- * Nothing charges, and there are no interrupts: a key that is held is only seen
- * by what looks for it, as the bootloader does. Live properties: "volume-up"
- * and "volume-down".
+ * Nothing charges. Only the keys and the cable cause interrupts, and only
+ * Android gets them. Live properties: "volume-up", "volume-down" and "power",
+ * for keys that are held.
  *
  * Registers: drivers/spmi/spmi-pmic-arb.c in Linux. The peripherals are those
  * of the phone's device tree in Linux. Which channel is for which peripheral
@@ -19,6 +19,7 @@
  */
 
 #include "qemu/osdep.h"
+#include "hw/core/irq.h"
 #include "hw/misc/live_property.h"
 #include "hw/misc/qcom_pmic_arb.h"
 #include "migration/vmstate.h"
@@ -51,6 +52,21 @@
 #define CHANNEL_WRITE_DATA  0x10
 #define CHANNEL_READ_DATA   0x18
 #define CHANNEL_IRQ_ENABLE  0x100
+#define IRQ_ENABLE_ON       BIT(0)
+#define CHANNEL_IRQ_STATUS  0x104
+#define CHANNEL_IRQ_CLEAR   0x108
+
+/*
+ * Interrupts of every peripheral, a bit for each. Names as in Linux. A latched
+ * one is reported until software clears it.
+ */
+#define PMIC_IRQ_STATE      0x10
+#define PMIC_IRQ_HIGH       0x12
+#define PMIC_IRQ_LOW        0x13
+#define PMIC_IRQ_CLEAR      0x14
+#define PMIC_IRQ_ENABLE     0x15
+#define PMIC_IRQ_DISABLE    0x16
+#define PMIC_IRQ_LATCHED    0x18
 
 #define WRITE_STRIDE        0x10000
 #define READ_STRIDE         0x80
@@ -100,6 +116,16 @@ static const struct {
     /* PM6150L: patterns and channels of the light, and its driver */
     { 0x5b0, 0x13, 0x10 }, { 0x5b1, 0x13, 0x02 }, { 0x5b2, 0x13, 0x02 },
     { 0x5b3, 0x13, 0x02 }, { 0x5d0, 0x19, 0x01 },
+    /*
+     * PMK8350: clock outputs. The always-on processor counts them from the
+     * first and lists them for Linux, but only if all are there. Subtypes are
+     * those it tells apart: the crystal (3 and 4 would do, too), distribution,
+     * five for radios, three with low noise, a divider and the sleep clock.
+     */
+    { 0x650, 0x06, 0x01 }, { 0x651, 0x06, 0x0c }, { 0x654, 0x06, 0x09 },
+    { 0x655, 0x06, 0x09 }, { 0x656, 0x06, 0x09 }, { 0x657, 0x06, 0x09 },
+    { 0x658, 0x06, 0x09 }, { 0x659, 0x06, 0x08 }, { 0x65a, 0x06, 0x08 },
+    { 0x65b, 0x06, 0x08 }, { 0x65e, 0x06, 0x0b }, { 0x660, 0x06, 0x02 },
 };
 
 /*
@@ -148,13 +174,6 @@ static const uint16_t pmic_sequencers[] = { 0x070, 0x270, 0x470, 0x616 };
 #define BOB                 0x5a0
 #define BOB_TYPE            0x29
 #define BOB_SUBTYPE         0x01
-/*
- * The always-on processor uses this one as the supply "vrm.soc", if XBL lists
- * it. Its type is a guess: XBL would only list a few types.
- */
-#define CLOCK               0x660
-#define CLOCK_TYPE          0x06
-#define CLOCK_SUBTYPE       0x01
 #define SUPPLY_STATE        0x08
 #define SUPPLY_STATE_STABLE BIT(7)
 #define SUPPLY_ENABLE       0x46
@@ -218,6 +237,13 @@ static const struct {
     { 0x06, 596 },          /* Chip at 25 degrees, 2 mV per kelvin */
     { 0x83, BATTERY_MV / 3 },     /* Supply */
     { 0x84, BATTERY_MV / 3 },     /* Battery */
+    /*
+     * The battery's thermistor at 25 degrees, 10 kOhm, and the resistor of 82
+     * kOhm that says which battery it is: as in the phone's device tree. The
+     * chip pulls them up with 30 and 100 kOhm.
+     */
+    { 0x2a, 1875 * 10 / (10 + 30) },
+    { 0x4b, 1875 * 82 / (82 + 100) },
 };
 
 /* What others give: a thermistor at 25 degrees is half of its divider */
@@ -229,11 +255,10 @@ static const struct {
  */
 #define PIN_VOLUME_UP       0x0c1
 #define PIN_STATUS          0x08
-#define PIN_LEVEL           0x10
 
-/* The volume-down key is at what else can reset the phone (INT_RT_STS) */
-#define POWER_ON_KEYS       0x10
-#define POWER_ON_KEYS_RESIN BIT(1)
+/* The other keys are at what switches the phone on: states of interrupts */
+#define POWER_ON_KEY_POWER  BIT(0)
+#define POWER_ON_KEY_RESIN  BIT(1)
 
 /*
  * What the PM7250B says about a cable that leads to a computer and has no
@@ -290,6 +315,67 @@ static bool arb_is_supply(const uint8_t *regs)
 static uint32_t arb_seconds(void)
 {
     return qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) / NANOSECONDS_PER_SECOND;
+}
+
+static void arb_update_irq(QcomPmicArbState *s)
+{
+    bool level = false;
+
+    memset(s->irq_channels, 0, sizeof(s->irq_channels));
+    for (int i = 0; i < QCOM_PMIC_ARB_NUM_CHANNELS; i++) {
+        uint8_t *regs = &s->regs[extract32(s->map[i], 8, 12) << 8];
+
+        if ((s->map[i] & CORE_MAP_IRQ_OWNER) && regs[PMIC_IRQ_LATCHED] &&
+            (s->irq_enable[i] & IRQ_ENABLE_ON)) {
+            s->irq_channels[i / 32] |= BIT(i % 32);
+            level = true;
+        }
+    }
+    qemu_set_irq(s->irq, level);
+}
+
+/*
+ * A state is latched when it changes to what software waits for. One that has
+ * been there all the time is not, not even for level interrupts: UEFI waits for
+ * a low level of "battery missing", and takes a latched one for a missing
+ * battery.
+ */
+static void arb_set_state(QcomPmicArbState *s, unsigned peripheral,
+                          uint8_t state)
+{
+    uint8_t *regs = &s->regs[peripheral << 8];
+    uint8_t rising = state & ~regs[PMIC_IRQ_STATE];
+    uint8_t falling = regs[PMIC_IRQ_STATE] & ~state;
+
+    regs[PMIC_IRQ_STATE] = state;
+    regs[PMIC_IRQ_LATCHED] |= regs[PMIC_IRQ_ENABLE] &
+                              ((rising & regs[PMIC_IRQ_HIGH]) |
+                               (falling & regs[PMIC_IRQ_LOW]));
+}
+
+/* Registers for interrupts that do more than store. Returns if it is one. */
+static bool arb_write_irq(QcomPmicArbState *s, uint8_t *regs, unsigned addr,
+                          uint8_t val)
+{
+    switch (addr) {
+    case PMIC_IRQ_CLEAR:
+        regs[PMIC_IRQ_LATCHED] &= ~val;
+        break;
+    case PMIC_IRQ_ENABLE:
+        regs[PMIC_IRQ_ENABLE] |= val;
+        break;
+    case PMIC_IRQ_DISABLE:
+        regs[PMIC_IRQ_ENABLE] &= ~val;
+        break;
+    case PMIC_IRQ_STATE:
+    case PMIC_IRQ_LATCHED:
+        return true;
+    default:
+        return false;
+    }
+    regs[PMIC_IRQ_DISABLE] = regs[PMIC_IRQ_ENABLE];
+    arb_update_irq(s);
+    return true;
 }
 
 /* Before a byte is read and after one was written */
@@ -366,10 +452,13 @@ static void arb_run(QcomPmicArbState *s, QcomPmicChannel *channel,
     case CMD_ZERO_WRITE:
         if (may_write) {
             for (int i = 0; i < bytes; i++) {
+                uint8_t val = CMD_OPCODE(cmd) == CMD_ZERO_WRITE ? 0 :
+                              channel->write_data[i / 4] >> (i % 4 * 8);
+
                 /* The first 16 registers say what a peripheral is */
-                if (addr + i >= 0x10) {
-                    regs[addr + i] = CMD_OPCODE(cmd) == CMD_ZERO_WRITE ? 0 :
-                        channel->write_data[i / 4] >> (i % 4 * 8);
+                if (addr + i >= 0x10 &&
+                    !arb_write_irq(s, regs, addr + i, val)) {
+                    regs[addr + i] = val;
                 }
                 if (sequencer) {
                     arb_sequencer(s, slave, regs, addr + i, true);
@@ -449,6 +538,7 @@ static void arb_core_write(void *opaque, hwaddr addr, uint64_t val,
 
     if (addr >= CORE_MAP(0) && addr < CORE_MAP(QCOM_PMIC_ARB_NUM_CHANNELS)) {
         s->map[(addr - CORE_MAP(0)) / 4] = val & CORE_MAP_WRITABLE;
+        arb_update_irq(s);
         return;
     }
     qemu_log_mask(LOG_UNIMP, "%s: write 0x%" PRIx64 " to 0x%"
@@ -466,6 +556,9 @@ static uint64_t arb_write_read(void *opaque, hwaddr addr, unsigned size)
     if (addr % WRITE_STRIDE == CHANNEL_IRQ_ENABLE) {
         return s->irq_enable[id];
     }
+    if (addr % WRITE_STRIDE == CHANNEL_IRQ_STATUS) {
+        return s->regs[extract32(s->map[id], 8, 12) << 8 | PMIC_IRQ_LATCHED];
+    }
     return arb_channel_read(&s->write_channel[id], addr % WRITE_STRIDE);
 }
 
@@ -480,6 +573,12 @@ static void arb_write_write(void *opaque, hwaddr addr, uint64_t val,
     }
     if (addr % WRITE_STRIDE == CHANNEL_IRQ_ENABLE) {
         s->irq_enable[id] = val;
+        arb_update_irq(s);
+        return;
+    }
+    if (addr % WRITE_STRIDE == CHANNEL_IRQ_CLEAR) {
+        arb_write_irq(s, &s->regs[extract32(s->map[id], 8, 12) << 8],
+                      PMIC_IRQ_CLEAR, val);
         return;
     }
     arb_channel_write(s, &s->write_channel[id], id, addr % WRITE_STRIDE, val,
@@ -521,6 +620,20 @@ static void arb_read_write(void *opaque, hwaddr addr, uint64_t val,
     }
 }
 
+/* Which channels have interrupts, for each processor; Android's is the first */
+static uint64_t arb_irqs_read(void *opaque, hwaddr addr, unsigned size)
+{
+    QcomPmicArbState *s = opaque;
+
+    return addr / 4 < ARRAY_SIZE(s->irq_channels) ? s->irq_channels[addr / 4] :
+                                                    0;
+}
+
+static void arb_irqs_write(void *opaque, hwaddr addr, uint64_t val,
+                           unsigned size)
+{
+}
+
 #define ARB_OPS(name)                                                       \
     static const MemoryRegionOps name##_ops = {                             \
         .read = name##_read,                                                \
@@ -533,17 +646,26 @@ static void arb_read_write(void *opaque, hwaddr addr, uint64_t val,
 ARB_OPS(arb_core);
 ARB_OPS(arb_write);
 ARB_OPS(arb_read);
+ARB_OPS(arb_irqs);
 
 /* The cable and the keys */
 static void arb_update_outside(QcomPmicArbState *s)
 {
     s->regs[PIN_VOLUME_UP << 8 | PIN_STATUS] = !s->volume_up;
-    s->regs[PIN_VOLUME_UP << 8 | PIN_LEVEL] = !s->volume_up;
-    s->regs[PMIC_POWER_ON << 8 | POWER_ON_KEYS] =
-        s->volume_down ? POWER_ON_KEYS_RESIN : 0;
+    arb_set_state(s, PIN_VOLUME_UP, !s->volume_up);
+    arb_set_state(s, PMIC_POWER_ON, (s->volume_down ? POWER_ON_KEY_RESIN : 0) |
+                                    (s->power ? POWER_ON_KEY_POWER : 0));
     for (int i = 0; i < ARRAY_SIZE(pmic_cable); i++) {
-        s->regs[pmic_cable[i].addr] = s->usb_cable ? pmic_cable[i].value : 0;
+        uint32_t addr = pmic_cable[i].addr;
+        uint8_t val = s->usb_cable ? pmic_cable[i].value : 0;
+
+        if ((addr & 0xff) == PMIC_IRQ_STATE) {
+            arb_set_state(s, addr >> 8, val);
+        } else {
+            s->regs[addr] = val;
+        }
     }
+    arb_update_irq(s);
 }
 
 static void arb_set_cable(void *opaque, int n, int level)
@@ -558,6 +680,8 @@ static const LiveProperty arb_live[] = {
     { "volume-up", "The key is held", offsetof(QcomPmicArbState, volume_up),
       0, 1, 0, .boolean = true },
     { "volume-down", "The key is held", offsetof(QcomPmicArbState, volume_down),
+      0, 1, 0, .boolean = true },
+    { "power", "The key is held", offsetof(QcomPmicArbState, power),
       0, 1, 0, .boolean = true },
 };
 
@@ -629,8 +753,6 @@ static void arb_reset_hold(Object *obj, ResetType type)
             regs[PMIC_PIN_SUBTYPE] = LDO_SUBTYPE;
         }
     }
-    s->regs[CLOCK << 8 | PMIC_PIN_TYPE] = CLOCK_TYPE;
-    s->regs[CLOCK << 8 | PMIC_PIN_SUBTYPE] = CLOCK_SUBTYPE;
     s->regs[BOB << 8 | PMIC_PIN_TYPE] = BOB_TYPE;
     s->regs[BOB << 8 | PMIC_PIN_SUBTYPE] = BOB_SUBTYPE;
     s->regs[BOB << 8 | SUPPLY_ENABLE] = SUPPLY_ENABLE_ON;
@@ -677,6 +799,10 @@ static void arb_init(Object *obj)
     sysbus_init_mmio(sbd, &s->core);
     sysbus_init_mmio(sbd, &s->write);
     sysbus_init_mmio(sbd, &s->read);
+    memory_region_init_io(&s->irqs, obj, &arb_irqs_ops, s,
+                          "qcom-pmic-arb.irqs", QCOM_PMIC_ARB_IRQS_SIZE);
+    sysbus_init_mmio(sbd, &s->irqs);
+    sysbus_init_irq(sbd, &s->irq);
     live_properties_init(obj, arb_live, ARRAY_SIZE(arb_live));
     qdev_init_gpio_in_named(DEVICE(obj), arb_set_cable, "usb-cable", 1);
 }
@@ -696,8 +822,8 @@ static const VMStateDescription arb_channel_vmstate = {
 
 static const VMStateDescription arb_vmstate = {
     .name = TYPE_QCOM_PMIC_ARB,
-    .version_id = 1,
-    .minimum_version_id = 1,
+    .version_id = 2,
+    .minimum_version_id = 2,
     .fields = (const VMStateField[]) {
         VMSTATE_UINT32_ARRAY(map, QcomPmicArbState,
                              QCOM_PMIC_ARB_NUM_CHANNELS),
@@ -712,6 +838,8 @@ static const VMStateDescription arb_vmstate = {
         VMSTATE_BOOL(usb_cable, QcomPmicArbState),
         VMSTATE_UINT32_ARRAY(irq_enable, QcomPmicArbState,
                              QCOM_PMIC_ARB_NUM_CHANNELS),
+        VMSTATE_UINT32_ARRAY(irq_channels, QcomPmicArbState,
+                             QCOM_PMIC_ARB_NUM_CHANNELS / 32),
         VMSTATE_UINT8_ARRAY(regs, QcomPmicArbState,
                             QCOM_PMIC_ARB_NUM_SLAVES * 0x10000),
         VMSTATE_UINT32_ARRAY(sequences, QcomPmicArbState,

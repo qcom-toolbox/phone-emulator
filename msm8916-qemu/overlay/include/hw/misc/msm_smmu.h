@@ -13,17 +13,23 @@
 #define TYPE_MSM_SMMU "msm-smmu"
 OBJECT_DECLARE_SIMPLE_TYPE(MsmSmmuState, MSM_SMMU)
 
-#define MSM_SMMU_MAX_STREAMS    4
+#define MSM_SMMU_MAX_STREAMS    8
+#define MSM_SMMU_MAX_BANKS      128
 
 /* What a device behind the SMMU sees as memory */
 #define TYPE_MSM_SMMU_STREAM "msm-smmu-stream"
 OBJECT_DECLARE_SIMPLE_TYPE(MsmSmmuStream, MSM_SMMU_STREAM)
 
+/*
+ * Interrupts: one that all context banks share, and as named GPIO "bank" one
+ * for each. A machine connects what its chip has.
+ */
 struct MsmSmmuState {
     SysBusDevice parent_obj;
 
     MemoryRegion iomem;
     qemu_irq context_irq;
+    qemu_irq bank_irq[MSM_SMMU_MAX_BANKS];
     uint32_t bank_offset;       /* Offset of the context banks */
     uint32_t num_banks;
     bool aarch64;               /* Later chips: also 64-bit tables */

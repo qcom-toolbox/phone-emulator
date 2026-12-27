@@ -14,6 +14,7 @@
 OBJECT_DECLARE_TYPE(MsmDsiPanelState, MsmDsiPanelClass, MSM_DSI_PANEL)
 
 #define TYPE_NT35521 "nt35521"
+#define TYPE_HX83112A_PANEL "hx83112a-panel"
 
 struct MsmDsiPanelState {
     DeviceState parent_obj;
