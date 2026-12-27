@@ -7,11 +7,14 @@
  * PHY, which reports that it is ready once it is powered and started. As in
  * QEMU's controller, the state cannot be saved.
  *
- * The phone's Linux insists on the inline encryption engine. It is announced
- * here, but it does not encrypt: requests that ask for it fail.
+ * The inline encryption engine (ICE) encrypts what a request writes and decrypts
+ * what it reads. Only the secure world writes keys, into the engine; the
+ * standard's own key registers are there, but nothing uses them.
  *
- * Registers: drivers/ufs/host/ufs-qcom.h and
- * drivers/phy/qualcomm/phy-qcom-qmp-ufs.c in Linux.
+ * Registers: drivers/ufs/host/ufs-qcom.h,
+ * drivers/phy/qualcomm/phy-qcom-qmp-ufs.c and drivers/soc/qcom/ice.c in Linux.
+ * The place of the keys is what the phone's TrustZone does. The order of their
+ * bytes is a guess: a disk image of a real phone may not decrypt here.
  */
 
 #include "qemu/osdep.h"
@@ -20,6 +23,8 @@
 #include "hw/core/qdev-properties-system.h"
 #include "migration/vmstate.h"
 #include "qemu/bitops.h"
+#include "qemu/bswap.h"
+#include "qemu/log.h"
 #include "qemu/module.h"
 #include "qcom_ufs.h"
 
@@ -35,6 +40,18 @@
 #define UFS_CRYPTO_AES_XTS      (3 << 16 | 8 << 8 | 0)
 #define UFS_CRYPTO_KEYS         0x1000
 #define UFS_CRYPTO_CAPABILITY   ((UFS_CRYPTO_KEYS / 0x100) << 24 | 31 << 8 | 1)
+
+#define ICE_VERSION             0x0008
+#define ICE_VERSION_VALUE       0x03010000  /* A guess */
+/* For each key: 64 bytes, then the configuration as in the UFS standard */
+#define ICE_KEYS                0x2000
+#define ICE_KEYS_END            (ICE_KEYS + QCOM_UFS_NUM_KEYS * ICE_KEY_STRIDE)
+#define ICE_KEY_STRIDE          0x80
+#define ICE_KEY_SIZE            64
+#define ICE_KEY_CONFIG          0x40
+#define ICE_KEY_ENABLE          BIT(31)
+#define ICE_KEY_UNIT(config)    (((config) & 0xff) * 512)
+#define AES_BLOCK               16
 
 #define PHY_START               0xc00
 #define PHY_START_SERDES        BIT(0)
@@ -137,6 +154,131 @@ static const MemoryRegionOps ufs_keys_ops = {
     .valid.max_access_size = 4,
 };
 
+static uint64_t ufs_ice_read(void *opaque, hwaddr addr, unsigned size)
+{
+    QcomUfsState *s = opaque;
+
+    if (addr == ICE_VERSION) {
+        return ICE_VERSION_VALUE;
+    }
+    /* Keys cannot be read back, their configuration can */
+    if (addr >= ICE_KEYS && addr < ICE_KEYS_END &&
+        addr % ICE_KEY_STRIDE < ICE_KEY_SIZE) {
+        return 0;
+    }
+    return s->ice_regs[addr / 4];
+}
+
+static void ufs_ice_write(void *opaque, hwaddr addr, uint64_t val,
+                          unsigned size)
+{
+    QcomUfsState *s = opaque;
+
+    s->ice_regs[addr / 4] = val;
+    if (addr >= ICE_KEYS && addr < ICE_KEYS_END) {
+        int slot = (addr - ICE_KEYS) / ICE_KEY_STRIDE;
+
+        g_clear_pointer(&s->data_cipher[slot], qcrypto_cipher_free);
+        g_clear_pointer(&s->tweak_cipher[slot], qcrypto_cipher_free);
+    }
+}
+
+static const MemoryRegionOps ufs_ice_ops = {
+    .read = ufs_ice_read,
+    .write = ufs_ice_write,
+    .endianness = DEVICE_LITTLE_ENDIAN,
+    .valid.min_access_size = 4,
+    .valid.max_access_size = 4,
+};
+
+static bool ufs_ice_load_key(QcomUfsState *s, unsigned slot)
+{
+    const uint32_t *regs = &s->ice_regs[(ICE_KEYS + slot * ICE_KEY_STRIDE) / 4];
+    uint8_t key[ICE_KEY_SIZE];
+
+    if (s->data_cipher[slot]) {
+        return true;
+    }
+    for (int i = 0; i < ICE_KEY_SIZE / 4; i++) {
+        stl_le_p(key + i * 4, regs[i]);
+    }
+    s->data_cipher[slot] = qcrypto_cipher_new(QCRYPTO_CIPHER_ALGO_AES_256,
+                                              QCRYPTO_CIPHER_MODE_ECB, key,
+                                              ICE_KEY_SIZE / 2, NULL);
+    s->tweak_cipher[slot] = qcrypto_cipher_new(QCRYPTO_CIPHER_ALGO_AES_256,
+                                               QCRYPTO_CIPHER_MODE_ECB,
+                                               key + ICE_KEY_SIZE / 2,
+                                               ICE_KEY_SIZE / 2, NULL);
+    return s->data_cipher[slot] && s->tweak_cipher[slot];
+}
+
+static void xor_tweak(uint8_t *buf, size_t len, uint64_t low, uint64_t high)
+{
+    for (size_t i = 0; i < len; i += AES_BLOCK) {
+        uint64_t carry = high >> 63;
+
+        stq_le_p(buf + i, ldq_le_p(buf + i) ^ low);
+        stq_le_p(buf + i + 8, ldq_le_p(buf + i + 8) ^ high);
+        high = high << 1 | low >> 63;
+        low = low << 1 ^ carry * 0x87;
+    }
+}
+
+/* AES-XTS; the number of the data unit is the tweak */
+static bool ufs_ice_crypt(UfsHc *u, unsigned slot, uint64_t number,
+                          uint8_t *buf, size_t len, bool encrypt)
+{
+    QcomUfsState *s = container_of(u, QcomUfsState, ufs);
+    uint32_t config, unit;
+
+    if (slot >= QCOM_UFS_NUM_KEYS) {
+        return false;
+    }
+    config = s->ice_regs[(ICE_KEYS + slot * ICE_KEY_STRIDE +
+                          ICE_KEY_CONFIG) / 4];
+    unit = ICE_KEY_UNIT(config);
+    if (!(config & ICE_KEY_ENABLE) || !unit || len % unit ||
+        !ufs_ice_load_key(s, slot)) {
+        qemu_log_mask(LOG_GUEST_ERROR,
+                      "%s: %zu bytes with key %u, configuration 0x%08x\n",
+                      TYPE_QCOM_UFS, len, slot, config);
+        return false;
+    }
+    for (size_t done = 0; done < len; done += unit, number++) {
+        uint8_t tweak[AES_BLOCK] = {};
+        uint8_t *data = buf + done;
+        uint64_t low, high;
+        int ret;
+
+        stq_le_p(tweak, number);
+        if (qcrypto_cipher_encrypt(s->tweak_cipher[slot], tweak, tweak,
+                                   sizeof(tweak), NULL) < 0) {
+            return false;
+        }
+        low = ldq_le_p(tweak);
+        high = ldq_le_p(tweak + 8);
+        xor_tweak(data, unit, low, high);
+        ret = encrypt ?
+              qcrypto_cipher_encrypt(s->data_cipher[slot], data, data, unit,
+                                     NULL) :
+              qcrypto_cipher_decrypt(s->data_cipher[slot], data, data, unit,
+                                     NULL);
+        if (ret < 0) {
+            return false;
+        }
+        xor_tweak(data, unit, low, high);
+    }
+    return true;
+}
+
+static void ufs_ice_forget_keys(QcomUfsState *s)
+{
+    for (int i = 0; i < QCOM_UFS_NUM_KEYS; i++) {
+        g_clear_pointer(&s->data_cipher[i], qcrypto_cipher_free);
+        g_clear_pointer(&s->tweak_cipher[i], qcrypto_cipher_free);
+    }
+}
+
 static void qcom_ufs_reset_hold(Object *obj, ResetType type)
 {
     QcomUfsState *s = QCOM_UFS(obj);
@@ -144,6 +286,8 @@ static void qcom_ufs_reset_hold(Object *obj, ResetType type)
     memset(s->vendor_regs, 0, sizeof(s->vendor_regs));
     memset(s->phy_regs, 0, sizeof(s->phy_regs));
     memset(s->key_regs, 0, sizeof(s->key_regs));
+    memset(s->ice_regs, 0, sizeof(s->ice_regs));
+    ufs_ice_forget_keys(s);
 }
 
 static void qcom_ufs_realize(DeviceState *dev, Error **errp)
@@ -160,6 +304,7 @@ static void qcom_ufs_realize(DeviceState *dev, Error **errp)
     }
     s->ufs.reg.cap = FIELD_DP32(s->ufs.reg.cap, CAP, CS, 1);
     s->ufs.reg.ccap = UFS_CRYPTO_CAPABILITY;
+    s->ufs.crypt = ufs_ice_crypt;
     memory_region_init_alias(&s->standard, OBJECT(dev), "standard",
                              &s->ufs.iomem, 0,
                              MIN(QCOM_UFS_SIZE,
@@ -187,8 +332,11 @@ static void qcom_ufs_init(Object *obj)
                                         &s->keys, 1);
     memory_region_init_io(&s->phy, obj, &ufs_phy_ops, s, "qcom-ufs-phy",
                           QCOM_UFS_PHY_SIZE);
+    memory_region_init_io(&s->ice, obj, &ufs_ice_ops, s, "qcom-ufs-ice",
+                          QCOM_UFS_ICE_SIZE);
     sysbus_init_mmio(sbd, &s->container);
     sysbus_init_mmio(sbd, &s->phy);
+    sysbus_init_mmio(sbd, &s->ice);
     sysbus_init_irq(sbd, &s->ufs.irq);
 }
 

@@ -72,6 +72,39 @@ static const OtherRule other_rules[] = {
     { 0x18323700, BIT(31), UINT32_MAX },
     { 0x18325700, BIT(31), UINT32_MAX },
     { 0x18325f00, BIT(31), UINT32_MAX },
+    /*
+     * Audio processor: a clock that is off until bit 0 turns it on, another
+     * whose new setting is in use at once, and power, on unless bit 0 is set
+     * (QHEE turns it off when the processor does not answer)
+     */
+    { 0x03c00000, BIT(31), UINT32_MAX, .unless = BIT(0) },
+    { 0x0391d000, .and = ~1 },
+    { 0x03389090, BIT(31), UINT32_MAX, .unless = BIT(0) },
+    { 0x03396090, BIT(31), UINT32_MAX, .unless = BIT(0) },
+    { 0x0339609c, BIT(0), UINT32_MAX },
+    /* Its bus and that of the compute processor have come to rest */
+    { 0x01f62004, BIT(0), UINT32_MAX },
+    { 0x01f74004, BIT(0), UINT32_MAX },
+    /* So have those of the modem. Without this, TrustZone stops for good */
+    { 0x01f63004, BIT(0), UINT32_MAX },
+    { 0x01f63010, BIT(0), UINT32_MAX },
+    { 0x01f64014, BIT(0), UINT32_MAX },
+    { 0x01f64020, BIT(0), UINT32_MAX },
+    /*
+     * The modem's clock request is accepted, and its first program has been
+     * started. It does not run, so Linux waits for it in vain, and turns it
+     * off again. If it could not even be started, QHEE would stop for good.
+     */
+    { 0x01f63040, BIT(0), UINT32_MAX },
+    { 0x04080408, BIT(0), UINT32_MAX },
+    /*
+     * Network accelerator (IPA): first and last word of the memory for its two
+     * sequencers. TrustZone puts the parts of their program there that say so.
+     */
+    { 0x01e42570, 0x81000, UINT32_MAX },
+    { 0x01e42574, 0x8107c, UINT32_MAX },
+    { 0x01e42578, 0x81080, UINT32_MAX },
+    { 0x01e4257c, 0x812ac, UINT32_MAX },
     /* Power of the neural network unit: on, unless bit 0 turns it off */
     { 0x09981004, BIT(31), UINT32_MAX, .unless = BIT(0) },
     /* Which cores the chip has: TrustZone only starts these */
@@ -79,14 +112,11 @@ static const OtherRule other_rules[] = {
     /* Version of the camera, "Titan 170", and of its bus */
     { 0x0ac40000, 0x00010700, UINT32_MAX },
     { 0x0ac40004, 0x20000000, UINT32_MAX },
-    /* Encryption engine of the storage: version 3.1, whose number is a guess */
-    { 0x01d90008, 0x03010000, UINT32_MAX },
     /* Units that can say that they need much current: all of them. A guess. */
     { 0x01fed010, UINT32_MAX, UINT32_MAX },
     /* More that XBL waits for as it sets up clocks. What they are is not known */
     { 0x00ff0040, BIT(7), UINT32_MAX },
     { 0x088e7040, BIT(7), UINT32_MAX },
-    { 0x03c00000, BIT(31), UINT32_MAX },
     { 0x03c00028, BIT(0), UINT32_MAX },
     /* PHY of the USB port: its PLL is locked, for UEFI */
     { 0x088e32a0, BIT(0), UINT32_MAX },

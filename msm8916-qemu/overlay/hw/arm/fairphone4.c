@@ -76,6 +76,7 @@
 
 #define FP4_UFS_BASE        0x01d84000
 #define FP4_UFS_PHY_BASE    0x01d87000
+#define FP4_UFS_ICE_BASE    0x01d90000
 #define FP4_UFS_STREAM      0x80
 #define FP4_UFS_SPI         265
 /* The bootloader makes the serial number of the phone from that of the UFS */
@@ -616,6 +617,7 @@ static DeviceState *fp4_create_dma_devices(MachineState *machine,
     sysbus_realize_and_unref(sbd, &error_fatal);
     sysbus_mmio_map(sbd, 0, FP4_UFS_BASE);
     sysbus_mmio_map(sbd, 1, FP4_UFS_PHY_BASE);
+    sysbus_mmio_map(sbd, 2, FP4_UFS_ICE_BASE);
     sysbus_connect_irq(sbd, 0, qdev_get_gpio_in(gic, FP4_UFS_SPI));
 
     dev = qdev_new(TYPE_QCOM_DWC3_UDC);

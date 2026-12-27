@@ -45,6 +45,14 @@ OBJECT_DECLARE_SIMPLE_TYPE(Hx83112aState, HX83112A_TOUCH)
 #define PROGRAM_END             0x00000001
 
 /*
+ * Commands to the flash memory with the program. It is never busy, and what
+ * software writes there is lost.
+ */
+#define MEM_FLASH_COMMAND       0x80000024
+#define FLASH_READ_STATUS       0x05
+#define MEM_FLASH_DATA          0x8000002c
+
+/*
  * A report: 4 bytes for each of 10 fingers, X and Y with the high byte first,
  * then the size of each finger, then their number, and a checksum. A finger
  * that is not there has all bits set.
@@ -122,6 +130,9 @@ static void hx83112a_store(Hx83112aState *s, uint32_t addr, uint32_t val)
     s->mem_address[i] = addr;
     s->mem_data[i] = val;
     s->mem_used = MAX(s->mem_used, i + 1);
+    if (addr == MEM_FLASH_COMMAND && val == FLASH_READ_STATUS) {
+        hx83112a_store(s, MEM_FLASH_DATA, 0);
+    }
 }
 
 static void hx83112a_set_events(Hx83112aState *s, bool down)
