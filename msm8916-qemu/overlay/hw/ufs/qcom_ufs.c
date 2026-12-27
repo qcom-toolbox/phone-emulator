@@ -15,6 +15,7 @@
 #include "qemu/osdep.h"
 #include "qapi/error.h"
 #include "hw/core/qdev-properties.h"
+#include "hw/core/qdev-properties-system.h"
 #include "migration/vmstate.h"
 #include "qemu/bitops.h"
 #include "qemu/module.h"
@@ -134,6 +135,7 @@ static const Property qcom_ufs_properties[] = {
     DEFINE_PROP_LINK("dma", QcomUfsState, dma, TYPE_MEMORY_REGION,
                      MemoryRegion *),
     DEFINE_PROP_STRING("serial", QcomUfsState, ufs.params.serial),
+    DEFINE_PROP_DRIVE("rpmb", QcomUfsState, ufs.rpmb.blk),
     DEFINE_PROP_UINT8("nutrs", QcomUfsState, ufs.params.nutrs, 32),
     DEFINE_PROP_UINT8("nutmrs", QcomUfsState, ufs.params.nutmrs, 8),
     DEFINE_PROP_UINT8("num-lanes", QcomUfsState, ufs.params.num_lanes, 2),

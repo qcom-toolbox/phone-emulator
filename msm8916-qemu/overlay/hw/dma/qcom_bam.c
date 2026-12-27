@@ -34,6 +34,8 @@
 #define BAM_CNFG_BITS           0x007c
 #define BAM_REVISION            0x1000
 #define BAM_NUM_PIPES           0x1008
+/* Where TrustZone looks whether buffers can be above 4 GiB */
+#define NUM_PIPES_WIDE          BIT(14)
 /* One page per execution environment */
 #define BAM_IRQ_SRCS_EE         0x3000
 #define BAM_IRQ_SRCS_MSK_EE     0x3004
@@ -65,6 +67,7 @@
 #define P_IRQ_TRNSFR_END        BIT(5)
 
 #define DESC_SIZE               8
+#define DESC_ADDR_HIGH          0xf     /* Bits 32 to 35, in byte 6 */
 #define DESC_CMD                BIT(3)
 #define CMD_ELEMENT_SIZE        16
 #define CMD_READ                BIT(0)
@@ -92,8 +95,11 @@ static uint32_t bam_srcs(QcomBamState *s)
     return srcs;
 }
 
-/* Register accesses of the peripheral, carried out from a list in memory */
-static void bam_run_commands(uint32_t addr, uint32_t len)
+/*
+ * Register accesses of the peripheral, carried out from a list in memory. A
+ * command has 24 bits of an address; the rest is that of the peripheral.
+ */
+static void bam_run_commands(QcomBamState *s, hwaddr addr, uint32_t len)
 {
     AddressSpace *as = &address_space_memory;
 
@@ -103,7 +109,7 @@ static void bam_run_commands(uint32_t addr, uint32_t len)
         hwaddr reg;
 
         dma_memory_read(as, addr, ce, sizeof(ce), MEMTXATTRS_UNSPECIFIED);
-        reg = le32_to_cpu(ce[0]) & 0xffffff;
+        reg = s->command_base | (le32_to_cpu(ce[0]) & 0xffffff);
         if (le32_to_cpu(ce[0]) >> 24 & CMD_READ) {
             uint32_t val = address_space_ldl_le(as, reg,
                                                 MEMTXATTRS_UNSPECIFIED, NULL);
@@ -128,7 +134,8 @@ static bool bam_step(QcomBamState *s, unsigned n)
     AddressSpace *as = &address_space_memory;
     QcomBamPipe *p = &s->pipe[n];
     uint8_t desc[DESC_SIZE];
-    uint32_t addr, len;
+    hwaddr addr;
+    uint32_t len;
     uint8_t flags;
     g_autofree uint8_t *buf = NULL;
 
@@ -137,12 +144,15 @@ static bool bam_step(QcomBamState *s, unsigned n)
     }
     dma_memory_read(as, p->fifo_addr + p->head, desc, sizeof(desc),
                     MEMTXATTRS_UNSPECIFIED);
-    addr = ldl_le_p(desc);
+    addr = (uint32_t)ldl_le_p(desc);
+    if (s->wide_addresses) {
+        addr |= (hwaddr)(desc[6] & DESC_ADDR_HIGH) << 32;
+    }
     len = lduw_le_p(desc + 4);
     flags = desc[7];
 
     if (flags & DESC_CMD) {
-        bam_run_commands(addr, len);
+        bam_run_commands(s, addr, len);
     } else if (!s->client[n]) {
         return false;
     } else if (p->ctrl & P_CTRL_TO_MEMORY) {
@@ -272,7 +282,7 @@ static uint64_t bam_read(void *opaque, hwaddr addr, unsigned size)
     case BAM_REVISION:
         return BAM_NUM_EES / 2 << 8 | 0x17;
     case BAM_NUM_PIPES:
-        return s->num_pipes;
+        return s->num_pipes | (s->wide_addresses ? NUM_PIPES_WIDE : 0);
     }
     return 0;
 }
@@ -398,6 +408,8 @@ static void bam_realize(DeviceState *dev, Error **errp)
 
 static const Property bam_properties[] = {
     DEFINE_PROP_UINT32("num-pipes", QcomBamState, num_pipes, 8),
+    DEFINE_PROP_UINT32("command-base", QcomBamState, command_base, 0),
+    DEFINE_PROP_BOOL("wide-addresses", QcomBamState, wide_addresses, false),
 };
 
 static const VMStateDescription vmstate_bam_pipe = {

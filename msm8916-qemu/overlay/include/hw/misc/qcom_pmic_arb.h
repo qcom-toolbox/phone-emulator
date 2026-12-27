@@ -18,8 +18,12 @@ OBJECT_DECLARE_SIMPLE_TYPE(QcomPmicArbState, QCOM_PMIC_ARB)
 #define QCOM_PMIC_ARB_WRITE_SIZE    0x2000000
 #define QCOM_PMIC_ARB_READ_SIZE     0x100000
 
-#define QCOM_PMIC_ARB_NUM_PERIPHERALS   128
-#define QCOM_PMIC_ARB_NUM_SLAVES        7
+#define QCOM_PMIC_ARB_NUM_CHANNELS      512
+#define QCOM_PMIC_ARB_NUM_SLAVES        16
+/* Memory for the programs of a chip's sequencer */
+#define QCOM_PMIC_ARB_SEQUENCE_WORDS    0x4000
+/* Processors with their own channels to read */
+#define QCOM_PMIC_ARB_NUM_READERS       8
 
 typedef struct QcomPmicChannel {
     uint32_t config;
@@ -34,10 +38,18 @@ struct QcomPmicArbState {
     MemoryRegion core;
     MemoryRegion write;
     MemoryRegion read;
-    QcomPmicChannel write_channel[QCOM_PMIC_ARB_NUM_PERIPHERALS];
-    QcomPmicChannel read_channel[QCOM_PMIC_ARB_NUM_PERIPHERALS];
-    uint32_t irq_enable[QCOM_PMIC_ARB_NUM_PERIPHERALS];
+    /* Slave and peripheral of every channel */
+    uint32_t map[QCOM_PMIC_ARB_NUM_CHANNELS];
+    QcomPmicChannel write_channel[QCOM_PMIC_ARB_NUM_CHANNELS];
+    QcomPmicChannel read_channel[QCOM_PMIC_ARB_NUM_READERS *
+                                 QCOM_PMIC_ARB_NUM_CHANNELS];
+    uint32_t irq_enable[QCOM_PMIC_ARB_NUM_CHANNELS];
     uint8_t regs[QCOM_PMIC_ARB_NUM_SLAVES * 0x10000];
+    uint32_t sequences[QCOM_PMIC_ARB_NUM_SLAVES * QCOM_PMIC_ARB_SEQUENCE_WORDS];
+    bool usb_cable;         /* Something with power is on the USB port */
+    int32_t volume_up;      /* Keys that are held */
+    int32_t volume_down;
+    uint32_t rtc_offset;    /* Of the clock, to the time since the start */
 };
 
 #endif

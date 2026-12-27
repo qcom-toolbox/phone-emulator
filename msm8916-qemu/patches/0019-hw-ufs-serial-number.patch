@@ -1,0 +1,39 @@
+hw/ufs: the serial number that was set
+
+The property "serial" had no effect: the device had an empty serial number. The
+bootloader of the Fairphone 4 makes the phone's serial number from it, and has
+no Fastboot without one.
+
+--- a/hw/ufs/ufs.c
++++ b/hw/ufs/ufs.c
+@@ -2444,6 +2444,20 @@
+     return desc;
+ }
+ 
++static StringDescriptor serial_number_str_desc(const char *serial)
++{
++    StringDescriptor desc = {
++        .descriptor_idn = UFS_QUERY_DESC_IDN_STRING,
++    };
++    size_t len = MIN(strlen(serial), ARRAY_SIZE(desc.UC));
++
++    for (size_t i = 0; i < len; i++) {
++        desc.UC[i] = cpu_to_be16(serial[i]);
++    }
++    desc.length = 2 + len * 2;
++    return desc;
++}
++
+ static const StringDescriptor null_str_desc = {
+     .length = 0x02,
+     .descriptor_idn = UFS_QUERY_DESC_IDN_STRING,
+@@ -2462,7 +2476,8 @@
+         desc = product_name_str_desc();
+         memcpy(&req->rsp_upiu.qr.data, &desc, desc.length);
+     } else if (index == u->device_desc.serial_number) {
+-        memcpy(&req->rsp_upiu.qr.data, &null_str_desc, null_str_desc.length);
++        desc = serial_number_str_desc(u->params.serial ?: "");
++        memcpy(&req->rsp_upiu.qr.data, &desc, desc.length);
+     } else if (index == u->device_desc.oem_id) {
+         memcpy(&req->rsp_upiu.qr.data, &null_str_desc, null_str_desc.length);
+     } else if (index == u->device_desc.product_revision_level) {

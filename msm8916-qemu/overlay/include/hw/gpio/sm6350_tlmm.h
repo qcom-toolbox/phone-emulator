@@ -21,6 +21,8 @@ struct Sm6350TlmmState {
 
     MemoryRegion iomem;
     uint32_t regs[SM6350_TLMM_SIZE / 4];
+    bool driven[SM6350_TLMM_NUM_GPIOS]; /* By the board, to ... */
+    bool level[SM6350_TLMM_NUM_GPIOS];  /* ... this */
 };
 
 #endif

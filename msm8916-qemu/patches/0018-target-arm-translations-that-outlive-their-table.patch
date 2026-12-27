@@ -1,0 +1,132 @@
+target/arm: translations that outlive their table
+
+A TLB may keep a translation until software invalidates it, also after
+TTBR0_EL1 was written. The UEFI of the Fairphone 4 needs that: with the MMU on,
+it points TTBR0_EL1 at an empty table and goes on running while it fills it.
+Here the write alone does not empty the TLB, but whatever is not in there is
+looked up in the new table, which has nothing yet.
+
+With the property "keeps-translations", look in the table before when the new
+one has no translation, until all of EL1's translations are invalidated or the
+ASID changes.
+
+--- a/target/arm/cpu.c
++++ b/target/arm/cpu.c
+@@ -1336,6 +1336,10 @@
+ static const Property arm_cpu_cfgend_property =
+             DEFINE_PROP_BOOL("cfgend", ARMCPU, cfgend, false);
+ 
++static const Property arm_cpu_keeps_translations_property =
++            DEFINE_PROP_BOOL("keeps-translations", ARMCPU, keeps_translations,
++                             false);
++
+ static const Property arm_cpu_has_vfp_property =
+             DEFINE_PROP_BOOL("vfp", ARMCPU, has_vfp, true);
+ 
+@@ -1582,6 +1586,11 @@
+                                         "execution state ");
+     }
+ #ifndef CONFIG_USER_ONLY
++    if (arm_feature(&cpu->env, ARM_FEATURE_AARCH64)) {
++        qdev_property_add_static(DEVICE(obj),
++                                 &arm_cpu_keeps_translations_property);
++    }
++
+     if (arm_feature(&cpu->env, ARM_FEATURE_CBAR) ||
+         arm_feature(&cpu->env, ARM_FEATURE_CBAR_RO)) {
+         qdev_property_add_static(DEVICE(obj), &arm_cpu_reset_cbar_property);
+--- a/target/arm/cpu.h
++++ b/target/arm/cpu.h
+@@ -1028,6 +1028,13 @@
+     bool has_vfp;
+     /* CPU has 32 VFP registers */
+     bool has_vfp_d32;
++    /*
++     * Whether the TLB is seen to keep what TTBR0_EL1 gave before it was
++     * written, until it is invalidated. It may; some firmware needs it.
++     */
++    bool keeps_translations;
++    bool old_ttbr0_valid;
++    uint64_t old_ttbr0;
+     /* CPU has Neon */
+     bool has_neon;
+     /* CPU has M-profile DSP extension */
+--- a/target/arm/helper.c
++++ b/target/arm/helper.c
+@@ -2983,11 +2983,18 @@
+ static void vmsa_ttbr_write(CPUARMState *env, const ARMCPRegInfo *ri,
+                             uint64_t value)
+ {
++    ARMCPU *cpu = env_archcpu(env);
++
+     /* If the ASID changes (with a 64-bit write), we must flush the TLB.  */
+     if (cpreg_field_type(ri) == MO_64 &&
+         extract64(raw_read(env, ri) ^ value, 48, 16) != 0) {
+-        ARMCPU *cpu = env_archcpu(env);
++        cpu->old_ttbr0_valid = false;
+         tlb_flush(CPU(cpu));
++    } else if (cpu->keeps_translations &&
++               ri->fieldoffset == offsetof(CPUARMState, cp15.ttbr0_el[1])) {
++        cpu->old_ttbr0 = raw_read(env, ri);
++        cpu->old_ttbr0_valid = arm_current_el(env) == 1 &&
++                               (env->cp15.sctlr_el[1] & SCTLR_M);
+     }
+     raw_write(env, ri, value);
+ }
+--- a/target/arm/ptw.c
++++ b/target/arm/ptw.c
+@@ -2074,6 +2074,7 @@
+         goto do_translation_fault;
+     }
+ 
++ walk:
+     if (!regime_is_stage2(mmu_idx)) {
+         /*
+          * The starting level depends on the virtual address size (which can
+@@ -2548,6 +2549,12 @@
+     return true;
+ 
+  do_translation_fault:
++    if (cpu->old_ttbr0_valid && ttbr != cpu->old_ttbr0 && !param.epd &&
++        el == 1 && !regime_is_stage2(mmu_idx) && !param.select) {
++        /* The TLB still has what the table before this one gave */
++        ttbr = cpu->old_ttbr0;
++        goto walk;
++    }
+     fi->type = ARMFault_Translation;
+  do_fault:
+     if (fi->s1ptw) {
+--- a/target/arm/tcg/tlb-insns.c
++++ b/target/arm/tcg/tlb-insns.c
+@@ -320,6 +320,7 @@
+     CPUState *cs = env_cpu(env);
+     int mask = vae1_tlbmask(env);
+ 
++    env_archcpu(env)->old_ttbr0_valid = false;
+     tlb_flush_by_mmuidx_all_cpus_synced(cs, mask);
+ }
+ 
+@@ -329,6 +330,7 @@
+     CPUState *cs = env_cpu(env);
+     int mask = vae1_tlbmask(env);
+ 
++    env_archcpu(env)->old_ttbr0_valid = false;
+     if (tlb_force_broadcast(env)) {
+         tlb_flush_by_mmuidx_all_cpus_synced(cs, mask);
+     } else {
+@@ -353,6 +355,7 @@
+     CPUState *cs = env_cpu(env);
+     int mask = alle1_tlbmask(env);
+ 
++    env_archcpu(env)->old_ttbr0_valid = false;
+     tlb_flush_by_mmuidx(cs, mask);
+ }
+ 
+@@ -380,6 +383,7 @@
+     CPUState *cs = env_cpu(env);
+     int mask = alle1_tlbmask(env);
+ 
++    env_archcpu(env)->old_ttbr0_valid = false;
+     tlb_flush_by_mmuidx_all_cpus_synced(cs, mask);
+ }
+ 

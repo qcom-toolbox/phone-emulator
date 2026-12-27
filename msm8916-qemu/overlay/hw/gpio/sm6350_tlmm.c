@@ -3,8 +3,8 @@
  *
  * SPDX-License-Identifier: GPL-2.0-or-later
  *
- * A pin reads as what software drives or as its pull resistor; nothing is
- * connected to the pins yet. There are no pin interrupts.
+ * A pin reads as what software drives, else as what the board drives, else as
+ * its pull resistor. There are no pin interrupts.
  *
  * Registers: drivers/pinctrl/qcom/pinctrl-sm6350.c in Linux.
  */
@@ -31,8 +31,10 @@ static uint64_t tlmm_read(void *opaque, hwaddr addr, unsigned size)
 
     if (addr / PIN_SIZE < SM6350_TLMM_NUM_GPIOS && addr % PIN_SIZE == PIN_IO) {
         uint32_t ctl = s->regs[(addr - PIN_IO + PIN_CTL) / 4];
+        unsigned pin = addr / PIN_SIZE;
         bool high = ctl & CTL_OE ? val & IO_OUT
-                                 : CTL_PULL(ctl) == CTL_PULL_UP;
+                  : s->driven[pin] ? s->level[pin]
+                  : CTL_PULL(ctl) == CTL_PULL_UP;
 
         return (val & IO_OUT) | (high ? IO_IN : 0);
     }
@@ -59,6 +61,15 @@ static void tlmm_reset_hold(Object *obj, ResetType type)
     memset(SM6350_TLMM(obj)->regs, 0, sizeof(SM6350_TLMM(obj)->regs));
 }
 
+/* Pins that the board never sets are not connected */
+static void tlmm_set_pin(void *opaque, int pin, int level)
+{
+    Sm6350TlmmState *s = opaque;
+
+    s->driven[pin] = true;
+    s->level[pin] = level;
+}
+
 static void tlmm_init(Object *obj)
 {
     Sm6350TlmmState *s = SM6350_TLMM(obj);
@@ -66,14 +77,17 @@ static void tlmm_init(Object *obj)
     memory_region_init_io(&s->iomem, obj, &tlmm_ops, s, TYPE_SM6350_TLMM,
                           SM6350_TLMM_SIZE);
     sysbus_init_mmio(SYS_BUS_DEVICE(obj), &s->iomem);
+    qdev_init_gpio_in(DEVICE(obj), tlmm_set_pin, SM6350_TLMM_NUM_GPIOS);
 }
 
 static const VMStateDescription tlmm_vmstate = {
     .name = TYPE_SM6350_TLMM,
-    .version_id = 1,
-    .minimum_version_id = 1,
+    .version_id = 2,
+    .minimum_version_id = 2,
     .fields = (const VMStateField[]) {
         VMSTATE_UINT32_ARRAY(regs, Sm6350TlmmState, SM6350_TLMM_SIZE / 4),
+        VMSTATE_BOOL_ARRAY(driven, Sm6350TlmmState, SM6350_TLMM_NUM_GPIOS),
+        VMSTATE_BOOL_ARRAY(level, Sm6350TlmmState, SM6350_TLMM_NUM_GPIOS),
         VMSTATE_END_OF_LIST()
     },
 };

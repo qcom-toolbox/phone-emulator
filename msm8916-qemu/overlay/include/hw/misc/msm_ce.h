@@ -23,8 +23,11 @@ struct MsmCeState {
     QcomBamState *bam;
 
     uint32_t regs[MSM_CE_MMIO_SIZE / 4];
+    uint32_t version;
+    bool has_sha512;
     bool running;
     bool through_regs;      /* Data comes from the registers, not the BAM */
+    unsigned hardware_key;  /* 0, or 1 + the key the operation may use */
     uint32_t done;
     GByteArray *in;
     GByteArray *out;

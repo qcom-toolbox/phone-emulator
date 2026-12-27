@@ -6,6 +6,7 @@
 #define GICD  0x17a00000
 #define GICR  0x17a60000
 #define UFS   0x01d84000
+#define CE    0x01dfa000
 #define UART_IRQ    (32 + 356)
 #define UFS_IRQ     (32 + 265)
 #define QTIMER_IRQ  (32 + 9)            /* Frame 1 */
@@ -269,6 +270,91 @@ static void test_ufs(void)
           ufs_send(1, 0xc4, inquiry, 2, 36) == 0);
 }
 
+/* One segment through the data registers of the crypto engine */
+static void ce_segment(uint32_t cfg, const uint32_t *data, uint32_t words)
+{
+    uint64_t end = now() + 19200000;
+
+    R(CE + 0x110) = words * 4;
+    R(CE + 0x200) = 0;
+    R(CE + 0x300) = cfg;
+    R(CE + 0x304) = words * 4;
+    R(CE + 0x308) = 0;
+    R(CE + 0x120) = 1;
+    for (uint32_t i = 0; i < words; i++) {
+        R(CE + 0x10) = data[i];
+    }
+    while (!(R(CE + 0x100) & 2) && now() < end) { }
+}
+
+static int ce_result(const uint32_t *want, uint32_t words)
+{
+    int ok = !(R(CE + 0x100) & 1);
+
+    for (uint32_t i = 0; i < words; i++) {
+        ok &= R(CE + 0x310 + i * 4) == want[i];
+    }
+    return ok;
+}
+
+static void ce_start(const uint32_t *key, uint32_t key_words,
+                     const uint32_t *iv)
+{
+    for (uint32_t i = 0; i < 16; i++) {
+        R(CE + 0x3040 + i * 4) = i < key_words ? key[i] : 0;
+    }
+    for (uint32_t i = 0; i < 8; i++) {
+        R(CE + 0x310 + i * 4) = iv ? iv[i] : 0;
+    }
+    R(CE + 0x390) = 0;
+    R(CE + 0x394) = 0;
+}
+
+static void test_crypto(void)
+{
+    /* RFC 4493, examples 2 and 3 */
+    static const uint32_t aes_key[] = {
+        0x2b7e1516, 0x28aed2a6, 0xabf71588, 0x09cf4f3c,
+    };
+    static const uint32_t message[] = {
+        0x6bc1bee2, 0x2e409f96, 0xe93d7e11, 0x7393172a, 0xae2d8a57,
+        0x1e03ac9c, 0x9eb76fac, 0x45af8e51, 0x30c81c46, 0xa35ce411,
+    };
+    static const uint32_t mac16[] = {
+        0x070a16b4, 0x6b4d4144, 0xf79bdd9d, 0xd04a287c,
+    };
+    static const uint32_t mac40[] = {
+        0xdfa66747, 0xde9ae630, 0x30ca3261, 0x1497c827,
+    };
+    /* RFC 4231, test case 2: "Jefe", "what do ya want for nothing?" */
+    static const uint32_t hmac_key[] = { 0x4a656665 };
+    static const uint32_t hmac_data[] = {
+        0x77686174, 0x20646f20, 0x79612077, 0x616e7420, 0x666f7220,
+        0x6e6f7468, 0x696e673f,
+    };
+    static const uint32_t hmac_mac[] = {
+        0x5bdcc146, 0xbf60754e, 0x6a042426, 0x089575c7,
+        0x5a003f08, 0x9d273983, 0x9dec58b9, 0x64ec3843,
+    };
+    static const uint32_t sha256_start[] = {
+        0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a,
+        0x510e527f, 0x9b05688c, 0x1f83d9ab, 0x5be0cd19,
+    };
+    const uint32_t cmac = 2 | 1 << 6 | 15 << 9, hmac = 1 | 1 << 6 | 1 << 9;
+    const uint32_t first = 1 << 17, last = 1 << 16;
+
+    ce_start(aes_key, 4, 0);
+    ce_segment(cmac | first | last, message, 4);
+    check("crypto: CMAC of whole blocks", ce_result(mac16, 4));
+    ce_start(aes_key, 4, 0);
+    ce_segment(cmac | first, message, 8);
+    ce_segment(cmac | last, message + 8, 2);
+    check("crypto: CMAC in two segments", ce_result(mac40, 4));
+    ce_start(hmac_key, 1, sha256_start);
+    ce_segment(hmac | first | last, hmac_data, 7);
+    check("crypto: HMAC with SHA-256", ce_result(hmac_mac, 8));
+}
+
 void main(void)
 {
     uint64_t start, end;
@@ -311,6 +397,7 @@ void main(void)
     R(0x14680000) = 0x12345678;
     check("imem: is memory", R(0x14680000) == 0x12345678);
     test_ufs();
+    test_crypto();
 
     R(UART + 0x644) = 1 << 27;
     R(UART + 0x630) = 1 << 27;

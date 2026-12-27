@@ -50,6 +50,8 @@ struct QcomBamState {
     const QcomBamClient *client[QCOM_BAM_MAX_PIPES];
     void *opaque[QCOM_BAM_MAX_PIPES];
     uint32_t num_pipes;
+    uint32_t command_base;
+    bool wide_addresses;
     bool busy;
 
     uint32_t ctrl;

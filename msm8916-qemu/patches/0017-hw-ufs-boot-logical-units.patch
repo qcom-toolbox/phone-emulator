@@ -1,0 +1,339 @@
+hw/ufs: boot logical units, and initialization that takes time
+
+Phones start from the well known boot logical unit (0xB0), which is another
+name for one of up to two ordinary logical units. The model accepted no reads
+there.
+
+- Add the property boot-lun-id to ufs-lu: 1 for boot unit A, 2 for B.
+- bBootLunEn selects between them and can be written. The choice is not kept
+  when QEMU ends.
+- The well known logical units answer TEST UNIT READY.
+- The configuration descriptor can be read.
+- Setting fDeviceInit takes 1 ms. A boot loader that starts it and looks later
+  took an answer at once for an error.
+
+--- a/hw/ufs/lu.c
++++ b/hw/ufs/lu.c
+@@ -379,6 +379,9 @@
+                                    true);
+         scsi_status = GOOD;
+         break;
++    case TEST_UNIT_READY:
++        scsi_status = GOOD;
++        break;
+     case START_STOP:
+         /* TODO: Revisit it when Power Management is implemented */
+         if (lun == UFS_UPIU_UFS_DEVICE_WLUN) {
+@@ -466,6 +469,7 @@
+ static const Property ufs_lu_props[] = {
+     DEFINE_PROP_DRIVE("drive", UfsLu, conf.blk),
+     DEFINE_PROP_UINT8("lun", UfsLu, lun, 0),
++    DEFINE_PROP_UINT8("boot-lun-id", UfsLu, boot_lun_id, 0),
+ };
+ 
+ static bool ufs_add_lu(UfsHc *u, UfsLu *lu, Error **errp)
+@@ -485,6 +489,22 @@
+         return false;
+     }
+ 
++    for (int i = 0; lu->boot_lun_id && i < UFS_MAX_LUS; i++) {
++        if (u->lus[i] && u->lus[i]->boot_lun_id == lu->boot_lun_id) {
++            error_setg(errp, "ufs boot logical unit %d already exists.",
++                       lu->boot_lun_id);
++            return false;
++        }
++    }
++
++    if (lu->boot_lun_id) {
++        u->device_desc.boot_enable = 1;
++        if (!u->attributes.boot_lun_en ||
++            lu->boot_lun_id < u->attributes.boot_lun_en) {
++            u->attributes.boot_lun_en = lu->boot_lun_id;
++        }
++    }
++
+     u->lus[lu->lun] = lu;
+     u->device_desc.number_lu++;
+     raw_dev_cap += (brdv_len >> UFS_GEOMETRY_CAPACITY_SHIFT);
+@@ -507,6 +527,7 @@
+     lu->unit_desc.length = sizeof(UnitDescriptor);
+     lu->unit_desc.descriptor_idn = UFS_QUERY_DESC_IDN_UNIT;
+     lu->unit_desc.lu_enable = 0x01;
++    lu->unit_desc.boot_lun_id = lu->boot_lun_id;
+     lu->unit_desc.logical_block_size = UFS_BLOCK_SIZE_SHIFT;
+     lu->unit_desc.unit_index = lu->lun;
+     lu->unit_desc.logical_block_count =
+@@ -527,6 +548,12 @@
+         return false;
+     }
+ 
++    if (lu->boot_lun_id > UFS_BOOT_LUN_ID_MAX) {
++        error_setg(errp, "boot-lun-id must be between 0 and %d",
++                   UFS_BOOT_LUN_ID_MAX);
++        return false;
++    }
++
+     return true;
+ }
+ 
+--- a/hw/ufs/ufs.c
++++ b/hw/ufs/ufs.c
+@@ -38,6 +38,15 @@
+ #define UFS_HID_DEFRAG_BATCH_DIV 10 /* ~10% of remaining per tick */
+ #define UFS_HID_PROGRESS_COMPLETE 100
+ 
++/* The initialization of a device takes time, and firmware counts on it */
++#define UFS_DEVICE_INIT_NS (1 * SCALE_MS)
++
++#define UFS_CONFIG_DESC_HEADER  0x16
++#define UFS_CONFIG_DESC_LU_SIZE 0x1a
++#define UFS_CONFIG_DESC_LUS     8
++#define UFS_CONFIG_DESC_SIZE \
++    (UFS_CONFIG_DESC_HEADER + UFS_CONFIG_DESC_LUS * UFS_CONFIG_DESC_LU_SIZE)
++
+ static void ufs_exec_req(UfsRequest *req);
+ static void ufs_fault_inject_execute_held_req(UfsRequest *hreq);
+ static void ufs_clear_req(UfsRequest *req);
+@@ -1614,6 +1623,27 @@
+     req->rsp_upiu.qr.selector = req->req_upiu.qr.selector;
+ }
+ 
++/*
++ * The well known boot logical unit is another name for the logical unit that
++ * bBootLunEn selects. It answers INQUIRY and REQUEST SENSE itself.
++ */
++static UfsLu *ufs_boot_lu(UfsHc *u, uint8_t opcode)
++{
++    switch (opcode) {
++    case TEST_UNIT_READY:
++    case READ_6:
++    case READ_10:
++    case READ_16:
++        for (int i = 0; u->attributes.boot_lun_en && i < UFS_MAX_LUS; i++) {
++            if (u->lus[i] &&
++                u->lus[i]->boot_lun_id == u->attributes.boot_lun_en) {
++                return u->lus[i];
++            }
++        }
++    }
++    return &u->boot_wlu;
++}
++
+ static UfsReqResult ufs_exec_scsi_cmd(UfsRequest *req)
+ {
+     UfsHc *u = req->hc;
+@@ -1636,7 +1666,7 @@
+         lu = &u->dev_wlu;
+         break;
+     case UFS_UPIU_BOOT_WLUN:
+-        lu = &u->boot_wlu;
++        lu = ufs_boot_lu(u, req->req_upiu.sc.cdb[0]);
+         break;
+     case UFS_UPIU_RPMB_WLUN:
+         lu = &u->rpmb_wlu;
+@@ -1750,7 +1780,7 @@
+ {
+     switch (idn) {
+     case UFS_QUERY_FLAG_IDN_FDEVICEINIT:
+-        u->flags.device_init = 0;
++        u->flags.device_init = 1;
+         break;
+     case UFS_QUERY_FLAG_IDN_PERMANENT_WPE:
+         u->flags.permanent_wp_en = value;
+@@ -1827,7 +1857,8 @@
+ 
+ static const int attr_permission[UFS_QUERY_ATTR_IDN_COUNT] = {
+     /* booting is not supported */
+-    [UFS_QUERY_ATTR_IDN_BOOT_LU_EN] = UFS_QUERY_ATTR_READ,
++    [UFS_QUERY_ATTR_IDN_BOOT_LU_EN] =
++        UFS_QUERY_ATTR_READ | UFS_QUERY_ATTR_WRITE,
+     [UFS_QUERY_ATTR_IDN_POWER_MODE] = UFS_QUERY_ATTR_READ,
+     [UFS_QUERY_ATTR_IDN_ACTIVE_ICC_LVL] =
+         UFS_QUERY_ATTR_READ | UFS_QUERY_ATTR_WRITE,
+@@ -2238,6 +2269,12 @@
+ static QueryRespCode ufs_write_attr_value(UfsHc *u, uint8_t idn, uint32_t value)
+ {
+     switch (idn) {
++    case UFS_QUERY_ATTR_IDN_BOOT_LU_EN:
++        if (value > UFS_BOOT_LUN_ID_MAX) {
++            return UFS_QUERY_RESULT_INVALID_VALUE;
++        }
++        u->attributes.boot_lun_en = value;
++        break;
+     case UFS_QUERY_ATTR_IDN_ACTIVE_ICC_LVL:
+         if (value > UFS_QUERY_ATTR_ACTIVE_ICC_MAXVALUE) {
+             return UFS_QUERY_RESULT_INVALID_VALUE;
+@@ -2449,6 +2486,59 @@
+     return desc;
+ }
+ 
++/* How the first eight logical units are set up. It cannot be written. */
++static QueryRespCode ufs_read_config_desc(UfsRequest *req)
++{
++    UfsHc *u = req->hc;
++    uint8_t *data = req->rsp_upiu.qr.data;
++    uint32_t alloc_unit = be32_to_cpu(u->geometry_desc.segment_size) *
++                          u->geometry_desc.allocation_unit_size;
++
++    if (req->req_upiu.qr.index) {
++        return UFS_QUERY_RESULT_INVALID_INDEX;
++    }
++
++    memset(data, 0, UFS_CONFIG_DESC_SIZE);
++    data[0] = UFS_CONFIG_DESC_SIZE;
++    data[1] = UFS_QUERY_DESC_IDN_CONFIGURATION;
++    data[3] = u->device_desc.boot_enable;
++    data[4] = u->device_desc.descr_access_en;
++    data[5] = u->device_desc.init_power_mode;
++    data[6] = u->device_desc.high_priority_lun;
++    data[7] = u->device_desc.secure_removal_type;
++    data[8] = u->device_desc.init_active_icc_level;
++    memcpy(&data[9], &u->device_desc.periodic_rtc_update, 2);
++    data[16] = u->device_desc.write_booster_buffer_preserve_user_space_en;
++    data[17] = u->device_desc.write_booster_buffer_type;
++    memcpy(&data[18],
++           &u->device_desc.num_shared_write_booster_buffer_alloc_units, 4);
++
++    for (int i = 0; i < UFS_CONFIG_DESC_LUS; i++) {
++        uint8_t *config = data + UFS_CONFIG_DESC_HEADER +
++                          i * UFS_CONFIG_DESC_LU_SIZE;
++        UnitDescriptor *unit;
++
++        if (!u->lus[i]) {
++            continue;
++        }
++        unit = &u->lus[i]->unit_desc;
++        config[0] = unit->lu_enable;
++        config[1] = unit->boot_lun_id;
++        config[2] = unit->lu_write_protect;
++        config[3] = unit->memory_type;
++        stl_be_p(&config[4],
++                 DIV_ROUND_UP(be64_to_cpu(unit->logical_block_count)
++                              << (unit->logical_block_size - BDRV_SECTOR_BITS),
++                              alloc_unit));
++        config[8] = unit->data_reliability;
++        config[9] = unit->logical_block_size;
++        config[10] = unit->provisioning_type;
++        memcpy(&config[11], &unit->context_capabilities, 2);
++        memcpy(&config[22], &unit->lu_num_write_booster_buffer_alloc_units, 4);
++    }
++    return UFS_QUERY_RESULT_SUCCESS;
++}
++
+ static QueryRespCode ufs_read_desc(UfsRequest *req)
+ {
+     UfsHc *u = req->hc;
+@@ -2465,6 +2555,9 @@
+         memcpy(&req->rsp_upiu.qr.data, &u->device_desc, sizeof(u->device_desc));
+         status = UFS_QUERY_RESULT_SUCCESS;
+         break;
++    case UFS_QUERY_DESC_IDN_CONFIGURATION:
++        status = ufs_read_config_desc(req);
++        break;
+     case UFS_QUERY_DESC_IDN_UNIT:
+         status = ufs_read_unit_desc(req);
+         break;
+@@ -2567,8 +2660,21 @@
+     return status;
+ }
+ 
++static void ufs_device_init_done(void *opaque)
++{
++    UfsHc *u = opaque;
++    UfsRequest *req = u->device_init_req;
++
++    u->device_init_req = NULL;
++    u->flags.device_init = 0;
++    if (req) {
++        ufs_complete_req(req, UFS_REQUEST_SUCCESS);
++    }
++}
++
+ static UfsReqResult ufs_exec_query_cmd(UfsRequest *req)
+ {
++    UfsHc *u = req->hc;
+     uint8_t query_func = req->req_upiu.header.query_func;
+     uint16_t data_segment_length;
+     QueryRespCode status;
+@@ -2587,6 +2693,15 @@
+                           data_segment_length);
+     ufs_build_query_response(req);
+ 
++    if (status == UFS_QUERY_RESULT_SUCCESS && !u->device_init_req &&
++        req->req_upiu.qr.opcode == UFS_UPIU_QUERY_OPCODE_SET_FLAG &&
++        req->req_upiu.qr.idn == UFS_QUERY_FLAG_IDN_FDEVICEINIT) {
++        u->device_init_req = req;
++        timer_mod(&u->device_init_timer,
++                  qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) + UFS_DEVICE_INIT_NS);
++        return UFS_REQUEST_NO_COMPLETE;
++    }
++
+     return UFS_REQUEST_SUCCESS;
+ }
+ 
+@@ -2696,6 +2811,12 @@
+ 
+ static void ufs_clear_req(UfsRequest *req)
+ {
++    if (req->hc->device_init_req == req) {
++        timer_del(&req->hc->device_init_timer);
++        req->hc->device_init_req = NULL;
++        req->hc->flags.device_init = 0;
++    }
++
+     if (req->sreq != NULL) {
+         SCSIRequest *sreq = req->sreq;
+         req->sreq = NULL;
+@@ -3183,8 +3304,8 @@
+     u->device_desc.product_name = 0x01;
+     u->device_desc.serial_number = 0x02;
+     u->device_desc.oem_id = 0x03;
+-    u->device_desc.ud_0_base_offset = 0x16;
+-    u->device_desc.ud_config_p_length = 0x1A;
++    u->device_desc.ud_0_base_offset = UFS_CONFIG_DESC_HEADER;
++    u->device_desc.ud_config_p_length = UFS_CONFIG_DESC_LU_SIZE;
+     u->device_desc.device_rtt_cap = 0x02;
+     u->device_desc.ufs_features_support = UFS_DEV_HIGH_TEMP_NOTIF |
+         UFS_DEV_LOW_TEMP_NOTIF;
+@@ -3244,6 +3365,8 @@
+      */
+     u->temperature = UFS_TEMPERATURE;
+ 
++    timer_init_ns(&u->device_init_timer, QEMU_CLOCK_VIRTUAL,
++                  ufs_device_init_done, u);
+     timer_init_ms(&u->idle_timer, QEMU_CLOCK_VIRTUAL_RT, ufs_idle_timer_cb, u);
+     timer_mod(&u->idle_timer, now + UFS_IDLE_TIMER_TICK);
+ 
+@@ -3352,6 +3475,7 @@
+ void ufs_unrealize(UfsHc *u)
+ {
+     timer_del(&u->idle_timer);
++    timer_del(&u->device_init_timer);
+ 
+     qemu_bh_delete(u->doorbell_bh);
+     qemu_bh_delete(u->complete_bh);
+--- a/hw/ufs/ufs.h
++++ b/hw/ufs/ufs.h
+@@ -80,9 +80,13 @@
+ struct UfsLu;
+ typedef UfsReqResult (*UfsScsiOp)(struct UfsLu *, UfsRequest *);
+ 
++/* Boot logical units A and B; 0 means none */
++#define UFS_BOOT_LUN_ID_MAX 2
++
+ typedef struct UfsLu {
+     DeviceState qdev;
+     uint8_t lun;
++    uint8_t boot_lun_id;
+     UnitDescriptor unit_desc;
+     SCSIBus bus;
+     SCSIDevice *scsi_dev;
+@@ -209,6 +213,8 @@
+     uint8_t temperature;
+ 
+     QEMUTimer idle_timer;
++    QEMUTimer device_init_timer;
++    UfsRequest *device_init_req;
+ 
+     uint32_t hid_fragment_count; /* Remaining fragmented 4KB units */
+     uint32_t hid_defrag_total; /* Requested units at defrag start */

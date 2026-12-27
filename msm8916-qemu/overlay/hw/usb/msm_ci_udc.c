@@ -3,9 +3,8 @@
  *
  * SPDX-License-Identifier: GPL-2.0-or-later
  *
- * The guest is the USB device. Instead of a cable there is a USB/IP server on
- * a character device, so that the "vhci-hcd" driver of a Linux host can plug
- * the emulated phone in:
+ * The guest is the USB device. Instead of a cable there is the USB/IP server of
+ * usbip_export.c, so that a Linux host can plug the emulated phone in:
  *
  *   -chardev socket,id=usb,host=127.0.0.1,port=3240,server=on,wait=off
  *   -global msm-ci-udc.chardev=usb
@@ -14,8 +13,7 @@
  * the hardware. Host mode, isochronous transfers and suspend are not modelled.
  *
  * Register layout from Little Kernel (platform/msm_shared/hsusb.h) and the
- * mainline Linux driver (drivers/usb/chipidea). Protocol from the Linux
- * document Documentation/usb/usbip_protocol.rst.
+ * mainline Linux driver (drivers/usb/chipidea).
  */
 
 #include "qemu/osdep.h"
@@ -111,31 +109,6 @@
 #define TOKEN_IOC               BIT(15)
 #define TOKEN_BYTES(token)      extract32(token, 16, 15)
 
-/* USB/IP */
-#define USBIP_VERSION           0x0111
-#define OP_REQ_IMPORT           0x8003
-#define OP_REP_IMPORT           0x0003
-#define OP_REQ_DEVLIST          0x8005
-#define OP_REP_DEVLIST          0x0005
-#define OP_HEADER_SIZE          8
-#define OP_BUSID_SIZE           32
-#define USBIP_BUSID             "1-1"
-#define USBIP_DEVID             (1 << 16 | 2)
-#define USBIP_SPEED_HIGH        3
-#define USBIP_CMD_SUBMIT        1
-#define USBIP_CMD_UNLINK        2
-#define USBIP_RET_SUBMIT        3
-#define USBIP_RET_UNLINK        4
-#define USBIP_HEADER_SIZE       48
-#define URB_ZERO_PACKET         0x40
-#define USBIP_MAX_URB           (16 * 1024 * 1024)
-#define USBIP_MAX_QUEUED        (4 * 1024 * 1024)
-
-/* Errors on the wire are Linux numbers, whatever the build host is */
-#define USBIP_EPIPE             (-32)
-#define USBIP_EOVERFLOW         (-75)
-#define USBIP_ECONNRESET        (-104)
-
 #define BUS_RESET_MS            10
 #define BUS_RECOVERY_MS         10
 
@@ -145,39 +118,6 @@ enum {
     BUS_RECOVERING,
     BUS_READY,
 };
-
-enum {
-    CTRL_IDLE,
-    CTRL_DATA_IN,
-    CTRL_DATA_OUT,
-    CTRL_STATUS_IN,
-    CTRL_STATUS_OUT,
-};
-
-/* The exporter has to know the descriptors before the host asks for them */
-enum {
-    ENUM_NONE,
-    ENUM_DEVICE,
-    ENUM_ADDRESS,
-    ENUM_CONFIG_HEADER,
-    ENUM_CONFIG,
-    ENUM_DONE,
-};
-
-struct UsbipUrb {
-    QTAILQ_ENTRY(UsbipUrb) next;
-    bool internal;
-    bool in;
-    bool zero_packet;       /* OUT: a zero-length packet must still follow */
-    uint32_t seqnum;
-    uint32_t len;
-    uint32_t done;
-    uint8_t setup[8];
-    uint8_t *data;
-};
-
-static void udc_pump(MsmCiUdcState *s);
-static void udc_enum_done(MsmCiUdcState *s, UsbipUrb *urb, int status);
 
 static uint32_t *udc_reg(MsmCiUdcState *s, hwaddr addr)
 {
@@ -350,70 +290,17 @@ static bool udc_packet(MsmCiUdcState *s, int p, UsbipUrb *urb, uint32_t *size,
     return true;
 }
 
-static void usbip_send(MsmCiUdcState *s, const void *buf, size_t len)
-{
-    qemu_chr_fe_write_all(&s->chr, buf, len);
-}
-
-static void usbip_reply(MsmCiUdcState *s, uint32_t command, uint32_t seqnum,
-                        int32_t status, const uint8_t *data, uint32_t actual)
-{
-    uint8_t hdr[USBIP_HEADER_SIZE] = { };
-    g_autoptr(GByteArray) out = g_byte_array_new();
-
-    stl_be_p(hdr, command);
-    stl_be_p(hdr + 4, seqnum);
-    stl_be_p(hdr + 20, status);
-    stl_be_p(hdr + 24, actual);
-    g_byte_array_append(out, hdr, sizeof(hdr));
-    if (data) {
-        g_byte_array_append(out, data, actual);
-    }
-    usbip_send(s, out->data, out->len);
-}
-
-static void urb_free(MsmCiUdcState *s, int p, UsbipUrb *urb)
-{
-    QTAILQ_REMOVE(&s->pipe[p].urbs, urb, next);
-    s->queued_bytes -= urb->len;
-    g_free(urb->data);
-    g_free(urb);
-}
-
-static void urb_complete(MsmCiUdcState *s, int p, UsbipUrb *urb, int status)
-{
-    if (urb->internal) {
-        udc_enum_done(s, urb, status);
-    } else {
-        usbip_reply(s, USBIP_RET_SUBMIT, urb->seqnum, status,
-                    urb->in ? urb->data : NULL, urb->done);
-    }
-    urb_free(s, p, urb);
-}
-
-static void udc_drop_urbs(MsmCiUdcState *s)
-{
-    for (int p = 0; p < ARRAY_SIZE(s->pipe); p++) {
-        UsbipUrb *urb, *tmp;
-
-        QTAILQ_FOREACH_SAFE(urb, &s->pipe[p].urbs, next, tmp) {
-            urb_free(s, p, urb);
-        }
-    }
-    s->ctrl_stage = CTRL_IDLE;
-}
-
 /* Returns true if anything happened */
 static bool udc_pump_control(MsmCiUdcState *s)
 {
-    UsbipUrb *urb = QTAILQ_FIRST(&s->pipe[0].urbs);
+    UsbipUrb *urb = QTAILQ_FIRST(&s->usb.urbs[0]);
     uint32_t size = 0;
     int error = 0;
 
     if (!urb) {
         return false;
     }
-    if (s->ctrl_stage == CTRL_IDLE) {
+    if (s->usb.ctrl_stage == CTRL_IDLE) {
         /* A real host is slower than the guest's completion handler */
         if ((*udc_reg(s, USB_ENDPTSETUPSTAT) & 1) ||
             (*udc_reg(s, USB_ENDPTCOMPLETE) & 0x10001)) {
@@ -425,7 +312,7 @@ static bool udc_pump_control(MsmCiUdcState *s)
                          urb->setup, 8, MEMTXATTRS_UNSPECIFIED);
         *udc_reg(s, USB_USBCMD) &= ~CMD_SETUP_TRIPWIRE;
         *udc_reg(s, USB_ENDPTSETUPSTAT) |= 1;
-        s->ctrl_stage = !urb->len ? CTRL_STATUS_IN :
+        s->usb.ctrl_stage = !urb->len ? CTRL_STATUS_IN :
                         urb->in ? CTRL_DATA_IN : CTRL_DATA_OUT;
         udc_raise(s, STS_UI);
         return true;
@@ -435,12 +322,12 @@ static bool udc_pump_control(MsmCiUdcState *s)
         return false;
     }
     if (udc_stalled(s, 0) || udc_stalled(s, 1)) {
-        s->ctrl_stage = CTRL_IDLE;
-        urb_complete(s, 0, urb, USBIP_EPIPE);
+        s->usb.ctrl_stage = CTRL_IDLE;
+        usbip_export_complete(&s->usb, urb, USBIP_EPIPE);
         return true;
     }
 
-    switch (s->ctrl_stage) {
+    switch (s->usb.ctrl_stage) {
     case CTRL_DATA_IN:
         if (!udc_packet(s, 1, urb, &size, &error)) {
             return false;
@@ -450,7 +337,7 @@ static bool udc_pump_control(MsmCiUdcState *s)
         }
         if (urb->done == urb->len ||
             size < QH_MAXPKT(udc_ldl(udc_qh(s, 1) + QH_CONFIG))) {
-            s->ctrl_stage = CTRL_STATUS_OUT;
+            s->usb.ctrl_stage = CTRL_STATUS_OUT;
         }
         return true;
     case CTRL_DATA_OUT:
@@ -461,12 +348,12 @@ static bool udc_pump_control(MsmCiUdcState *s)
             break;
         }
         if (urb->done == urb->len) {
-            s->ctrl_stage = CTRL_STATUS_IN;
+            s->usb.ctrl_stage = CTRL_STATUS_IN;
         }
         return true;
     case CTRL_STATUS_IN:
     case CTRL_STATUS_OUT: {
-        int p = s->ctrl_stage == CTRL_STATUS_IN;
+        int p = s->usb.ctrl_stage == CTRL_STATUS_IN;
 
         if (!s->pipe[p].primed) {
             return false;
@@ -475,14 +362,14 @@ static bool udc_pump_control(MsmCiUdcState *s)
         break;
     }
     }
-    s->ctrl_stage = CTRL_IDLE;
-    urb_complete(s, 0, urb, error);
+    s->usb.ctrl_stage = CTRL_IDLE;
+    usbip_export_complete(&s->usb, urb, error);
     return true;
 }
 
 static bool udc_pump_pipe(MsmCiUdcState *s, int p)
 {
-    UsbipUrb *urb = QTAILQ_FIRST(&s->pipe[p].urbs);
+    UsbipUrb *urb = QTAILQ_FIRST(&s->usb.urbs[p]);
     uint32_t maxpkt, size = 0;
     int error = 0;
 
@@ -490,7 +377,7 @@ static bool udc_pump_pipe(MsmCiUdcState *s, int p)
         return false;
     }
     if (udc_stalled(s, p)) {
-        urb_complete(s, p, urb, USBIP_EPIPE);
+        usbip_export_complete(&s->usb, urb, USBIP_EPIPE);
         return true;
     }
     maxpkt = QH_MAXPKT(udc_ldl(udc_qh(s, p) + QH_CONFIG));
@@ -498,86 +385,44 @@ static bool udc_pump_pipe(MsmCiUdcState *s, int p)
         return false;
     }
     if (error) {
-        urb_complete(s, p, urb, error);
+        usbip_export_complete(&s->usb, urb, error);
     } else if (urb->done == urb->len) {
         if (urb->zero_packet && size == maxpkt) {
             urb->zero_packet = false;
         } else {
-            urb_complete(s, p, urb, 0);
+            usbip_export_complete(&s->usb, urb, 0);
         }
     } else if (urb->in && size < maxpkt) {
-        urb_complete(s, p, urb, 0);
+        usbip_export_complete(&s->usb, urb, 0);
     }
     return true;
 }
 
-static void udc_pump(MsmCiUdcState *s)
+static bool udc_step(void *opaque)
 {
-    bool progress;
+    MsmCiUdcState *s = opaque;
+    bool progress = false;
 
-    if (s->pumping) {
-        return;
-    }
-    s->pumping = true;
-    do {
-        progress = false;
-        if (s->bus_state == BUS_READY && udc_running(s)) {
-            progress = udc_pump_control(s);
-            for (int p = 2; p < ARRAY_SIZE(s->pipe); p++) {
-                progress |= udc_pump_pipe(s, p);
-            }
+    if (s->bus_state == BUS_READY && udc_running(s)) {
+        progress = udc_pump_control(s);
+        for (int p = 2; p < ARRAY_SIZE(s->pipe); p++) {
+            progress |= udc_pump_pipe(s, p);
         }
-    } while (progress);
-    s->pumping = false;
-    if (s->client) {
-        qemu_chr_fe_accept_input(&s->chr);
     }
+    return progress;
 }
 
-static void udc_bus_reset(MsmCiUdcState *s)
+static void udc_bus_reset(void *opaque)
 {
-    udc_drop_urbs(s);
+    MsmCiUdcState *s = opaque;
+
+    usbip_export_drop_urbs(&s->usb);
     s->bus_state = BUS_RESETTING;
     *udc_reg(s, USB_DEVICEADDR) = 0;
     *udc_reg(s, USB_PORTSC) &= ~PORTSC_STATUS;
     udc_raise(s, STS_URI);
     timer_mod(s->bus_timer, qemu_clock_get_ms(QEMU_CLOCK_VIRTUAL) +
                             BUS_RESET_MS);
-}
-
-static void udc_control_internal(MsmCiUdcState *s, uint8_t type,
-                                 uint8_t request, uint16_t value, uint16_t len)
-{
-    UsbipUrb *urb = g_new0(UsbipUrb, 1);
-
-    urb->internal = true;
-    urb->in = type & 0x80;
-    urb->len = len;
-    urb->data = g_malloc0(len);
-    urb->setup[0] = type;
-    urb->setup[1] = request;
-    stw_le_p(urb->setup + 2, value);
-    stw_le_p(urb->setup + 6, len);
-    s->queued_bytes += len;
-    QTAILQ_INSERT_TAIL(&s->pipe[0].urbs, urb, next);
-}
-
-static void udc_enum_request(MsmCiUdcState *s)
-{
-    switch (s->enum_step) {
-    case ENUM_DEVICE:
-        udc_control_internal(s, 0x80, 6, 0x0100, sizeof(s->dev_desc));
-        break;
-    case ENUM_ADDRESS:
-        udc_control_internal(s, 0x00, 5, USBIP_DEVID & 0x7f, 0);
-        break;
-    case ENUM_CONFIG_HEADER:
-        udc_control_internal(s, 0x80, 6, 0x0200, 9);
-        break;
-    case ENUM_CONFIG:
-        udc_control_internal(s, 0x80, 6, 0x0200, s->cfg_len);
-        break;
-    }
 }
 
 static void udc_bus_timer(void *opaque)
@@ -593,266 +438,35 @@ static void udc_bus_timer(void *opaque)
                                 BUS_RECOVERY_MS);
     } else if (s->bus_state == BUS_RECOVERING) {
         s->bus_state = BUS_READY;
-        s->enum_step = ENUM_DEVICE;
-        udc_enum_request(s);
-        udc_pump(s);
+        usbip_export_enumerate(&s->usb);
     }
 }
 
-static void usbip_op_header(uint8_t *hdr, uint16_t code, uint32_t status)
-{
-    stw_be_p(hdr, USBIP_VERSION);
-    stw_be_p(hdr + 2, code);
-    stl_be_p(hdr + 4, status);
-}
-
-static void usbip_append_device(MsmCiUdcState *s, GByteArray *out)
-{
-    uint8_t dev[312] = { };
-
-    pstrcpy((char *)dev, 256, "/sys/devices/qemu/" TYPE_MSM_CI_UDC);
-    pstrcpy((char *)dev + 256, OP_BUSID_SIZE, USBIP_BUSID);
-    stl_be_p(dev + 288, USBIP_DEVID >> 16);
-    stl_be_p(dev + 292, USBIP_DEVID & 0xffff);
-    stl_be_p(dev + 296, USBIP_SPEED_HIGH);
-    stw_be_p(dev + 300, lduw_le_p(s->dev_desc + 8));
-    stw_be_p(dev + 302, lduw_le_p(s->dev_desc + 10));
-    stw_be_p(dev + 304, lduw_le_p(s->dev_desc + 12));
-    memcpy(dev + 306, s->dev_desc + 4, 3);
-    dev[309] = 0;                       /* Not configured yet */
-    dev[310] = s->dev_desc[17];
-    dev[311] = s->cfg_desc[4];
-    g_byte_array_append(out, dev, sizeof(dev));
-}
-
-/* Answer the request that was waiting for the descriptors */
-static void usbip_finish_op(MsmCiUdcState *s, bool ok)
-{
-    g_autoptr(GByteArray) out = g_byte_array_new();
-    uint8_t hdr[OP_HEADER_SIZE];
-
-    if (s->pending_op == OP_REQ_IMPORT) {
-        usbip_op_header(hdr, OP_REP_IMPORT, ok ? 0 : 1);
-        g_byte_array_append(out, hdr, sizeof(hdr));
-        if (ok) {
-            usbip_append_device(s, out);
-            s->imported = true;
-        }
-    } else {
-        uint8_t count[4] = { 0, 0, 0, ok };
-
-        usbip_op_header(hdr, OP_REP_DEVLIST, 0);
-        g_byte_array_append(out, hdr, sizeof(hdr));
-        g_byte_array_append(out, count, sizeof(count));
-        if (ok) {
-            unsigned listed = 0;
-
-            usbip_append_device(s, out);
-            for (uint32_t i = 0; i + 9 <= s->cfg_len && s->cfg_desc[i];
-                 i += s->cfg_desc[i]) {
-                if (s->cfg_desc[i + 1] == 4 && s->cfg_desc[i + 3] == 0 &&
-                    listed < s->cfg_desc[4]) {
-                    uint8_t intf[4] = { };
-
-                    memcpy(intf, &s->cfg_desc[i + 5], 3);
-                    g_byte_array_append(out, intf, sizeof(intf));
-                    listed++;
-                }
-            }
-        }
-    }
-    s->pending_op = 0;
-    usbip_send(s, out->data, out->len);
-}
-
-static void udc_enum_done(MsmCiUdcState *s, UsbipUrb *urb, int status)
-{
-    bool ok = !status && urb->done == urb->len;
-
-    switch (s->enum_step) {
-    case ENUM_DEVICE:
-        if (ok) {
-            memcpy(s->dev_desc, urb->data, sizeof(s->dev_desc));
-        }
-        break;
-    case ENUM_CONFIG_HEADER:
-        if (ok) {
-            s->cfg_len = MIN(lduw_le_p(urb->data + 2), sizeof(s->cfg_desc));
-            ok = s->cfg_len >= 9;
-        }
-        break;
-    case ENUM_CONFIG:
-        if (ok) {
-            memcpy(s->cfg_desc, urb->data, s->cfg_len);
-        }
-        break;
-    }
-    s->enum_step = ok ? s->enum_step + 1 : ENUM_NONE;
-    if (!ok) {
-        qemu_log_mask(LOG_GUEST_ERROR, "%s: guest failed enumeration\n",
-                      TYPE_MSM_CI_UDC);
-    }
-    if (!ok || s->enum_step == ENUM_DONE) {
-        if (s->pending_op) {
-            usbip_finish_op(s, ok);
-        }
-    } else {
-        udc_enum_request(s);
-    }
-}
-
-static void usbip_start_op(MsmCiUdcState *s, uint16_t code)
-{
-    s->pending_op = code;
-    if (!udc_running(s) || !s->cable) {
-        usbip_finish_op(s, false);
-    } else {
-        udc_bus_reset(s);
-    }
-}
-
-static void usbip_unlink(MsmCiUdcState *s, uint32_t seqnum, uint32_t target)
-{
-    for (int p = 0; p < ARRAY_SIZE(s->pipe); p++) {
-        UsbipUrb *urb;
-
-        QTAILQ_FOREACH(urb, &s->pipe[p].urbs, next) {
-            if (!urb->internal && urb->seqnum == target) {
-                if (p == 0 && urb == QTAILQ_FIRST(&s->pipe[0].urbs)) {
-                    s->ctrl_stage = CTRL_IDLE;
-                }
-                urb_free(s, p, urb);
-                usbip_reply(s, USBIP_RET_UNLINK, seqnum, USBIP_ECONNRESET,
-                            NULL, 0);
-                return;
-            }
-        }
-    }
-    usbip_reply(s, USBIP_RET_UNLINK, seqnum, 0, NULL, 0);
-}
-
-/* Handle one message from the start of the buffer. Returns its size or 0. */
-static size_t usbip_parse(MsmCiUdcState *s, const uint8_t *buf, size_t avail)
-{
-    if (s->pending_op) {
-        return 0;
-    }
-    if (!s->imported) {
-        uint16_t code;
-
-        if (avail < OP_HEADER_SIZE) {
-            return 0;
-        }
-        code = lduw_be_p(buf + 2);
-        if (code == OP_REQ_DEVLIST) {
-            usbip_start_op(s, code);
-            return OP_HEADER_SIZE;
-        }
-        if (code != OP_REQ_IMPORT) {
-            qemu_log_mask(LOG_GUEST_ERROR, "%s: bad USB/IP request 0x%04x\n",
-                          TYPE_MSM_CI_UDC, code);
-            qemu_chr_fe_disconnect(&s->chr);
-            return avail;
-        }
-        if (avail < OP_HEADER_SIZE + OP_BUSID_SIZE) {
-            return 0;
-        }
-        usbip_start_op(s, code);
-        return OP_HEADER_SIZE + OP_BUSID_SIZE;
-    }
-
-    if (avail < USBIP_HEADER_SIZE) {
-        return 0;
-    }
-    if (ldl_be_p(buf) == USBIP_CMD_UNLINK) {
-        usbip_unlink(s, ldl_be_p(buf + 4), ldl_be_p(buf + 20));
-        return USBIP_HEADER_SIZE;
-    }
-    if (ldl_be_p(buf) == USBIP_CMD_SUBMIT) {
-        bool in = ldl_be_p(buf + 12);
-        uint32_t ep = ldl_be_p(buf + 16) & 0xf;
-        uint32_t len = ldl_be_p(buf + 24);
-        size_t total = USBIP_HEADER_SIZE + (in ? 0 : len);
-        UsbipUrb *urb;
-
-        if (len <= USBIP_MAX_URB) {
-            if (avail < total) {
-                return 0;
-            }
-            urb = g_new0(UsbipUrb, 1);
-            urb->seqnum = ldl_be_p(buf + 4);
-            urb->in = in;
-            urb->zero_packet = !in && len &&
-                               (ldl_be_p(buf + 20) & URB_ZERO_PACKET);
-            urb->len = len;
-            urb->data = g_malloc0(len);
-            memcpy(urb->setup, buf + 40, 8);
-            if (!in) {
-                memcpy(urb->data, buf + USBIP_HEADER_SIZE, len);
-            }
-            s->queued_bytes += len;
-            /* Control transfers use both directions of endpoint 0 */
-            QTAILQ_INSERT_TAIL(&s->pipe[ep ? ep * 2 + in : 0].urbs, urb, next);
-            return total;
-        }
-    }
-    qemu_log_mask(LOG_GUEST_ERROR, "%s: bad USB/IP message\n",
-                  TYPE_MSM_CI_UDC);
-    qemu_chr_fe_disconnect(&s->chr);
-    return avail;
-}
-
-static int usbip_can_receive(void *opaque)
+static bool udc_connected(void *opaque)
 {
     MsmCiUdcState *s = opaque;
 
-    return s->queued_bytes > USBIP_MAX_QUEUED ? 0 : 64 * 1024;
+    return udc_running(s) && s->cable;
 }
 
-static void usbip_receive(void *opaque, const uint8_t *buf, int size)
-{
-    MsmCiUdcState *s = opaque;
-    size_t used = 0, n;
-
-    g_byte_array_append(s->rx, buf, size);
-    while (s->client && used < s->rx->len &&
-           (n = usbip_parse(s, s->rx->data + used, s->rx->len - used))) {
-        used += n;
-    }
-    if (s->client && used) {
-        g_byte_array_remove_range(s->rx, 0, MIN(used, s->rx->len));
-    }
-    udc_pump(s);
-}
-
-static void usbip_event(void *opaque, QEMUChrEvent event)
+static void udc_host_gone(void *opaque, bool was_imported)
 {
     MsmCiUdcState *s = opaque;
 
-    if (event != CHR_EVENT_OPENED && event != CHR_EVENT_CLOSED) {
-        return;
-    }
-    /* Either way the host is gone, or not there yet */
-    udc_drop_urbs(s);
     timer_del(s->bus_timer);
-    g_byte_array_set_size(s->rx, 0);
-    s->client = event == CHR_EVENT_OPENED;
-    s->pending_op = 0;
-    s->enum_step = ENUM_NONE;
-    if (s->imported && udc_running(s)) {
+    if (was_imported && udc_running(s)) {
         udc_raise(s, STS_SLI);
     }
-    s->imported = false;
     s->bus_state = BUS_IDLE;
 }
 
-/* The guest left the bus: to the host this looks like an unplugged cable */
-static void udc_detach(MsmCiUdcState *s)
-{
-    if (s->client && (s->imported || s->pending_op)) {
-        qemu_chr_fe_disconnect(&s->chr);
-    }
-}
+static const UsbipExportOps udc_export_ops = {
+    .name = TYPE_MSM_CI_UDC,
+    .connected = udc_connected,
+    .bus_reset = udc_bus_reset,
+    .step = udc_step,
+    .host_gone = udc_host_gone,
+};
 
 static const LiveProperty udc_live[] = {
     { "usb-cable", "The cable is plugged in", offsetof(MsmCiUdcState, cable),
@@ -869,7 +483,7 @@ static const LiveProperty udc_live[] = {
 static void udc_cable_changed(Object *obj, const LiveProperty *prop)
 {
     if (!MSM_CI_UDC(obj)->cable) {
-        udc_detach(MSM_CI_UDC(obj));
+        usbip_export_detach(&MSM_CI_UDC(obj)->usb);
     }
 }
 
@@ -983,9 +597,9 @@ static void udc_write(void *opaque, hwaddr addr, uint64_t value, unsigned size)
     }
     udc_update_irq(s);
     if (was_running && !udc_running(s)) {
-        udc_detach(s);
+        usbip_export_detach(&s->usb);
     }
-    udc_pump(s);
+    usbip_export_pump(&s->usb);
 }
 
 static const MemoryRegionOps udc_ops = {
@@ -1006,7 +620,7 @@ static void udc_reset_hold(Object *obj, ResetType type)
 {
     MsmCiUdcState *s = MSM_CI_UDC(obj);
 
-    udc_detach(s);
+    usbip_export_detach(&s->usb);
     udc_reset_regs(s);
     memset(s->ulpi, 0, sizeof(s->ulpi));
 }
@@ -1015,8 +629,7 @@ static void udc_realize(DeviceState *dev, Error **errp)
 {
     MsmCiUdcState *s = MSM_CI_UDC(dev);
 
-    qemu_chr_fe_set_handlers(&s->chr, usbip_can_receive, usbip_receive,
-                             usbip_event, NULL, s, NULL, true);
+    usbip_export_realize(&s->usb);
 }
 
 static void udc_init(Object *obj)
@@ -1029,23 +642,19 @@ static void udc_init(Object *obj)
     sysbus_init_mmio(SYS_BUS_DEVICE(obj), &s->iomem);
     sysbus_init_irq(SYS_BUS_DEVICE(obj), &s->irq);
     s->bus_timer = timer_new_ms(QEMU_CLOCK_VIRTUAL, udc_bus_timer, s);
-    s->rx = g_byte_array_new();
-    for (int p = 0; p < ARRAY_SIZE(s->pipe); p++) {
-        QTAILQ_INIT(&s->pipe[p].urbs);
-    }
+    usbip_export_init(&s->usb, &udc_export_ops, s);
 }
 
 static void udc_finalize(Object *obj)
 {
     MsmCiUdcState *s = MSM_CI_UDC(obj);
 
-    udc_drop_urbs(s);
+    usbip_export_finalize(&s->usb);
     timer_free(s->bus_timer);
-    g_byte_array_unref(s->rx);
 }
 
 static const Property udc_properties[] = {
-    DEFINE_PROP_CHR("chardev", MsmCiUdcState, chr),
+    DEFINE_PROP_CHR("chardev", MsmCiUdcState, usb.chr),
 };
 
 /*
@@ -1055,15 +664,8 @@ static const Property udc_properties[] = {
 static int udc_post_load(void *opaque, int version_id)
 {
     MsmCiUdcState *s = opaque;
-    bool imported = s->saved_imported;
 
-    if (s->client) {
-        /* Connected before loading: a new client starts from nothing */
-        s->imported = false;
-        qemu_chr_fe_disconnect(&s->chr);
-    }
-    s->imported = imported;
-    usbip_event(s, CHR_EVENT_CLOSED);
+    usbip_export_loaded(&s->usb, s->saved_imported);
     return 0;
 }
 
@@ -1071,7 +673,7 @@ static int udc_pre_save(void *opaque)
 {
     MsmCiUdcState *s = opaque;
 
-    s->saved_imported = s->imported;
+    s->saved_imported = s->usb.imported;
     return 0;
 }
 

@@ -6,26 +6,33 @@
  * The bus to the power chips. A channel per peripheral takes commands that
  * read or write up to 8 bytes; they complete at once. The chips are those of
  * the Fairphone 4: PM6350, PM7250B, PM6150L and PMK8350. They identify
- * themselves and store what software writes, but do nothing with it: no
- * regulators, ADC, clock, charger, keys or pins. There are no interrupts.
+ * themselves and store what software writes, but do little with it: supplies
+ * say that they are on, the ADC gives fixed values, and a clock counts seconds.
+ * Nothing charges, and there are no interrupts: a key that is held is only seen
+ * by what looks for it, as the bootloader does. Live properties: "volume-up"
+ * and "volume-down".
  *
  * Registers: drivers/spmi/spmi-pmic-arb.c in Linux. The peripherals are those
- * of the phone's device tree in Linux; their numbering here is made up, as
- * software reads it from the arbiter.
+ * of the phone's device tree in Linux. Which channel is for which peripheral
+ * is up to the boot loader: the phone's own fills the table as it goes. Until
+ * then there is a made-up one, for a kernel that is started without it.
  */
 
 #include "qemu/osdep.h"
+#include "hw/misc/live_property.h"
 #include "hw/misc/qcom_pmic_arb.h"
 #include "migration/vmstate.h"
 #include "qemu/bitops.h"
 #include "qemu/log.h"
 #include "qemu/module.h"
+#include "qemu/timer.h"
 
 #define CORE_VERSION        0x000
 #define CORE_VERSION_VALUE  0x50000000
 #define CORE_FEATURES       0x004
 #define CORE_MAP(n)         (0x900 + (n) * 4)
 #define CORE_MAP_IRQ_OWNER  BIT(24)
+#define CORE_MAP_WRITABLE   0x010fff00
 
 /* A channel */
 #define CHANNEL_CMD         0x00
@@ -47,6 +54,7 @@
 
 #define WRITE_STRIDE        0x10000
 #define READ_STRIDE         0x80
+#define READER_STRIDE       0x10000
 
 /* Of every peripheral, and of the first one of a chip */
 #define PMIC_REVISION4      0x103
@@ -61,7 +69,195 @@
 #define PMIC_PIN_SUBTYPE    0x05
 #define PMIC_PIN_LOW_VOLTAGE 0x10
 
-/* Slave address and upper half of the register address */
+/*
+ * What switches the phone on and off. XBL checks the type; the subtypes, of the
+ * first chip and of others, are those of this generation in Qualcomm's kernels.
+ */
+#define PMIC_POWER_ON               0x08
+#define POWER_ON_TYPE               0x01
+#define POWER_ON_SUBTYPE_PRIMARY    0x04
+#define POWER_ON_SUBTYPE_SECONDARY  0x05
+/* XBL only reads this, and goes on if bit 2 is set; what it means is unknown */
+#define POWER_ON_STATUS             0xda
+#define POWER_ON_STATUS_GOOD        BIT(2)
+
+/*
+ * Others that XBL looks for by type and by subtype, of which it needs a driver
+ * to start. They only keep what is written: the phone has a battery and no
+ * cable. Subtypes that XBL does not compare are made up.
+ */
+static const struct {
+    uint16_t peripheral;
+    uint8_t type;
+    uint8_t subtype;
+} pmic_others[] = {
+    /* PM7250B: charger */
+    { 0x210, 0x02, 0x01 }, { 0x211, 0x02, 0x02 }, { 0x212, 0x02, 0x03 },
+    { 0x213, 0x02, 0x04 }, { 0x214, 0x02, 0x05 }, { 0x215, 0x02, 0x06 },
+    { 0x216, 0x02, 0x07 },
+    /* Watches the battery, and measures its charge */
+    { 0x21d, 0x09, 0x07 }, { 0x248, 0x0d, 0x04 },
+    /* PM6150L: patterns and channels of the light, and its driver */
+    { 0x5b0, 0x13, 0x10 }, { 0x5b1, 0x13, 0x02 }, { 0x5b2, 0x13, 0x02 },
+    { 0x5b3, 0x13, 0x02 }, { 0x5d0, 0x19, 0x01 },
+};
+
+/*
+ * The sequencer of a chip, with programs for its supplies that XBL loads and
+ * reads back. They do not run. How XBL accesses it tells what is here; the
+ * revision, which XBL looks at, is a guess, and so is the size of the memory.
+ */
+#define SEQUENCER_TYPE      0x16
+#define SEQUENCER_SUBTYPE   0x01
+#define SEQUENCER_REVISION  0x0302
+/* A count of something, which XBL wants not to be zero */
+#define SEQUENCER_COUNT     0x07
+#define SEQUENCER_MODE      0x41
+#define SEQUENCER_NEXT      BIT(7)  /* Go to the next word after an access */
+#define SEQUENCER_ADDR      0x42
+#define SEQUENCER_WRITE     0x48
+#define SEQUENCER_READ      0x4c
+/* First 32 bytes times this of permanent memory, which is empty here */
+#define SEQUENCER_FIXED     0xa2
+#define SEQUENCER_FIXED_SIZE 0x40
+/* Then this times 32 words to load */
+#define SEQUENCER_MEMORY    0xa0
+#define SEQUENCER_MEMORY_SIZE 0x80
+
+static const uint16_t pmic_sequencers[] = { 0x070, 0x270, 0x470, 0x616 };
+
+/*
+ * Supplies. How many there are is as in XBL, and which bucks are of the fast
+ * kind as in Linux's qcom-rpmh-regulator; where they are follows from the
+ * clocks of the bucks that XBL uses. They keep what is set, but switch nothing.
+ * The state is what the always-on processor waits for.
+ */
+#define BUCK_FIRST          0x14    /* Every third: control, stage, clock */
+#define BUCK_STRIDE         3
+#define BUCK_FAST_TYPE      0x1c
+#define BUCK_FAST_SUBTYPE   0x0b
+#define BUCK_SLOW_TYPE      0x03
+#define BUCK_SLOW_SUBTYPE   0x0a
+#define BUCK_REVISION       0x0300  /* XBL takes 2 and lower for older ones */
+#define LDO_FIRST           0x40
+/*
+ * Converter that keeps a supply up when the battery is low. XBL and the
+ * always-on processor have a driver of their own for this type. The subtype is
+ * a guess; it is known not to be 4 or 6.
+ */
+#define BOB                 0x5a0
+#define BOB_TYPE            0x29
+#define BOB_SUBTYPE         0x01
+/*
+ * The always-on processor uses this one as the supply "vrm.soc", if XBL lists
+ * it. Its type is a guess: XBL would only list a few types.
+ */
+#define CLOCK               0x660
+#define CLOCK_TYPE          0x06
+#define CLOCK_SUBTYPE       0x01
+#define SUPPLY_STATE        0x08
+#define SUPPLY_STATE_STABLE BIT(7)
+#define SUPPLY_ENABLE       0x46
+#define SUPPLY_ENABLE_ON    BIT(7)
+#define LDO_TYPE            0x04
+#define LDO_SUBTYPE         0x60    /* Made up; XBL wants 53 or higher */
+
+static const struct {
+    uint8_t slave;
+    uint8_t fast_bucks;
+    uint8_t bucks;
+    uint8_t ldos;
+} pmic_supplies[] = {
+    { 1, 2, 6, 22 },        /* PM6350 */
+    { 5, 7, 8, 11 },        /* PM6150L */
+};
+
+/*
+ * Clock that counts seconds, and its alarm, which never goes off. UEFI looks
+ * for this type, and stops if there is none. The registers are those of
+ * Linux's rtc-pm8xxx. It counts from 0 when the phone is switched on, as after
+ * the battery was taken out: Android keeps the difference to the real time.
+ */
+#define RTC                 0x661
+#define RTC_ALARM           0x662
+#define RTC_TYPE            0x07
+#define RTC_SUBTYPE         0x01
+#define RTC_ALARM_SUBTYPE   0x03
+#define RTC_WRITE           0x40
+#define RTC_CTRL            0x46
+#define RTC_CTRL_ENABLE     BIT(7)
+#define RTC_READ            0x48
+
+/* The battery's voltage at 194.637 uV a step, as XBL reads it */
+#define PMIC_GAUGE          0x248
+#define GAUGE_VOLTAGE       0xc0
+#define BATTERY_MV          3900
+
+/*
+ * The converter of a chip measures at once. Registers and channels are those
+ * of Linux's qcom-spmi-adc5; the values are those of a phone at rest.
+ */
+#define ADC_TYPE            0x08
+#define ADC_SUBTYPE         0x01
+#define ADC_STATUS          0x08
+#define ADC_STATUS_DONE     BIT(0)
+#define ADC_CHANNEL         0x44
+#define ADC_REQUEST         0x47
+#define ADC_REQUEST_START   BIT(7)
+#define ADC_DATA            0x50
+#define ADC_CODE(mv)        ((mv) * 0x70e4 / 1875)
+
+static const uint16_t pmic_adcs[] = { 0x231, 0x431, 0x631 };
+
+static const struct {
+    uint8_t channel;
+    uint16_t mv;
+} adc_inputs[] = {
+    { 0x00, 0 },            /* Ground */
+    { 0x01, 1250 },         /* Reference */
+    { 0x06, 596 },          /* Chip at 25 degrees, 2 mV per kelvin */
+    { 0x83, BATTERY_MV / 3 },     /* Supply */
+    { 0x84, BATTERY_MV / 3 },     /* Battery */
+};
+
+/* What others give: a thermistor at 25 degrees is half of its divider */
+#define ADC_OTHER_MV        (1875 / 2)
+
+/*
+ * The volume-up key connects this pin of the PM6350 to ground, and a resistor
+ * pulls it up. UEFI reads the level where the state of the interrupt is.
+ */
+#define PIN_VOLUME_UP       0x0c1
+#define PIN_STATUS          0x08
+#define PIN_LEVEL           0x10
+
+/* The volume-down key is at what else can reset the phone (INT_RT_STS) */
+#define POWER_ON_KEYS       0x10
+#define POWER_ON_KEYS_RESIN BIT(1)
+
+/*
+ * What the PM7250B says about a cable that leads to a computer and has no
+ * second Type-C plug: the names are those of Linux's drivers for the charger
+ * (qcom_smbx) and the port (qcom_pmic_typec).
+ */
+static const struct {
+    uint32_t addr;
+    uint8_t value;
+} pmic_cable[] = {
+    /* INT_RT_STS: plugged in */
+    { 0x21310, BIT(4) },
+    /* APSD_STATUS: done. APSD_RESULT: a port of a computer */
+    { 0x21307, BIT(0) },
+    { 0x21308, BIT(0) },
+    /* SNK_STATUS: the other side offers what every USB port does */
+    { 0x21506, BIT(3) },
+    /* STATE_MACHINE_STATUS: attached */
+    { 0x21509, BIT(5) },
+    /* MISC_STATUS: it has power, is stable and attached, not turned around */
+    { 0x2150b, BIT(5) | BIT(3) | BIT(0) },
+};
+
+/* Slave address and upper half of the register address, before XBL runs */
 static const uint16_t pmic_peripherals[] = {
     /* PM6350 */
     0x001, 0x008, 0x024, 0x0c0, 0x0c1, 0x0c2, 0x0c3, 0x0c4, 0x0c5, 0x0c6,
@@ -73,21 +269,73 @@ static const uint16_t pmic_peripherals[] = {
     0x401, 0x424, 0x431, 0x435, 0x4c0, 0x4c1, 0x4c2, 0x4c3, 0x4c4, 0x4c5,
     0x4c6, 0x4c7, 0x4c8, 0x4c9, 0x4ca, 0x4cb, 0x501, 0x5d3, 0x5d8, 0x5d9,
     /* PMK8350 */
-    0x601, 0x608, 0x613, 0x631, 0x634, 0x661, 0x662, 0x670, 0x671, 0x6b0,
-    0x6b1, 0x6b2, 0x6b3,
+    0x601, 0x608, 0x613, 0x631, 0x634, 0x660, 0x661, 0x662, 0x670, 0x671,
+    0x6b0, 0x6b1, 0x6b2, 0x6b3,
 };
 QEMU_BUILD_BUG_ON(ARRAY_SIZE(pmic_peripherals) >
-                  QCOM_PMIC_ARB_NUM_PERIPHERALS);
+                  QCOM_PMIC_ARB_NUM_CHANNELS);
 
-static const uint8_t pmic_subtypes[QCOM_PMIC_ARB_NUM_SLAVES] = {
+static const uint8_t pmic_subtypes[] = {
     0x36, 0x36, 0x2e, 0x2e, 0x1f, 0x1f, 0x2f,
 };
+
+static bool arb_is_supply(const uint8_t *regs)
+{
+    return regs[PMIC_PIN_TYPE] == BUCK_FAST_TYPE ||
+           regs[PMIC_PIN_TYPE] == BUCK_SLOW_TYPE ||
+           regs[PMIC_PIN_TYPE] == LDO_TYPE ||
+           regs[PMIC_PIN_TYPE] == BOB_TYPE;
+}
+
+static uint32_t arb_seconds(void)
+{
+    return qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) / NANOSECONDS_PER_SECOND;
+}
+
+/* Before a byte is read and after one was written */
+static void arb_sequencer(QcomPmicArbState *s, unsigned slave, uint8_t *regs,
+                          unsigned addr, bool write)
+{
+    unsigned word = lduw_le_p(&regs[SEQUENCER_ADDR]) / 4;
+    uint32_t *memory = &s->sequences[slave * QCOM_PMIC_ARB_SEQUENCE_WORDS];
+
+    /* The last byte of a word written, or the first of one read */
+    if (addr != (write ? SEQUENCER_WRITE + 3 : SEQUENCER_READ)) {
+        return;
+    }
+    if (write) {
+        memory[word] = ldl_le_p(&regs[SEQUENCER_WRITE]);
+    } else {
+        stl_le_p(&regs[SEQUENCER_READ], memory[word]);
+    }
+    if (regs[SEQUENCER_MODE] & SEQUENCER_NEXT) {
+        stw_le_p(&regs[SEQUENCER_ADDR], (word + 1) * 4);
+    }
+}
+
+static void arb_adc_request(uint8_t *regs)
+{
+    unsigned mv = ADC_OTHER_MV;
+
+    if (!(regs[ADC_REQUEST] & ADC_REQUEST_START)) {
+        return;
+    }
+    for (int i = 0; i < ARRAY_SIZE(adc_inputs); i++) {
+        if (adc_inputs[i].channel == regs[ADC_CHANNEL]) {
+            mv = adc_inputs[i].mv;
+        }
+    }
+    stw_le_p(&regs[ADC_DATA], ADC_CODE(mv));
+    regs[ADC_STATUS] = ADC_STATUS_DONE;
+}
 
 static void arb_run(QcomPmicArbState *s, QcomPmicChannel *channel,
                     unsigned id, uint32_t cmd, bool may_write)
 {
     unsigned addr = CMD_ADDR(cmd), bytes = CMD_BYTES(cmd);
-    uint8_t *regs = &s->regs[pmic_peripherals[id] << 8];
+    unsigned slave = extract32(s->map[id], 16, 4);
+    uint8_t *regs = &s->regs[extract32(s->map[id], 8, 12) << 8];
+    bool sequencer = regs[PMIC_PIN_TYPE] == SEQUENCER_TYPE;
 
     channel->status = STATUS_DONE;
     if (addr + bytes > 0x100) {
@@ -99,6 +347,16 @@ static void arb_run(QcomPmicArbState *s, QcomPmicChannel *channel,
     case CMD_READ:
         channel->read_data[0] = channel->read_data[1] = 0;
         for (int i = 0; i < bytes; i++) {
+            if (sequencer) {
+                arb_sequencer(s, slave, regs, addr + i, false);
+            }
+            if (addr + i == SUPPLY_STATE && arb_is_supply(regs)) {
+                regs[SUPPLY_STATE] = regs[SUPPLY_ENABLE] & SUPPLY_ENABLE_ON ?
+                                     SUPPLY_STATE_STABLE : 0;
+            }
+            if (addr + i == RTC_READ && regs == &s->regs[RTC << 8]) {
+                stl_le_p(&regs[RTC_READ], arb_seconds() + s->rtc_offset);
+            }
             channel->read_data[i / 4] |= (uint32_t)regs[addr + i] <<
                                          (i % 4 * 8);
         }
@@ -113,13 +371,23 @@ static void arb_run(QcomPmicArbState *s, QcomPmicChannel *channel,
                     regs[addr + i] = CMD_OPCODE(cmd) == CMD_ZERO_WRITE ? 0 :
                         channel->write_data[i / 4] >> (i % 4 * 8);
                 }
+                if (sequencer) {
+                    arb_sequencer(s, slave, regs, addr + i, true);
+                }
+                if (regs[PMIC_PIN_TYPE] == ADC_TYPE &&
+                    addr + i == ADC_REQUEST) {
+                    arb_adc_request(regs);
+                }
+                if (addr + i == RTC_WRITE + 3 && regs == &s->regs[RTC << 8]) {
+                    s->rtc_offset = ldl_le_p(&regs[RTC_WRITE]) - arb_seconds();
+                }
             }
             return;
         }
         break;
     }
     qemu_log_mask(LOG_UNIMP, "%s: command 0x%08x to 0x%x\n",
-                  TYPE_QCOM_PMIC_ARB, cmd, pmic_peripherals[id]);
+                  TYPE_QCOM_PMIC_ARB, cmd, extract32(s->map[id], 8, 12));
     channel->status |= STATUS_FAILURE;
 }
 
@@ -160,16 +428,16 @@ static void arb_channel_write(QcomPmicArbState *s, QcomPmicChannel *channel,
 
 static uint64_t arb_core_read(void *opaque, hwaddr addr, unsigned size)
 {
+    QcomPmicArbState *s = opaque;
+
     if (addr == CORE_VERSION) {
         return CORE_VERSION_VALUE;
     }
     if (addr == CORE_FEATURES) {
-        return ARRAY_SIZE(pmic_peripherals);
+        return QCOM_PMIC_ARB_NUM_CHANNELS;
     }
-    if (addr >= CORE_MAP(0) &&
-        addr < CORE_MAP(ARRAY_SIZE(pmic_peripherals))) {
-        return pmic_peripherals[(addr - CORE_MAP(0)) / 4] << 8 |
-               CORE_MAP_IRQ_OWNER;
+    if (addr >= CORE_MAP(0) && addr < CORE_MAP(QCOM_PMIC_ARB_NUM_CHANNELS)) {
+        return s->map[(addr - CORE_MAP(0)) / 4];
     }
     return 0;
 }
@@ -177,8 +445,14 @@ static uint64_t arb_core_read(void *opaque, hwaddr addr, unsigned size)
 static void arb_core_write(void *opaque, hwaddr addr, uint64_t val,
                            unsigned size)
 {
-    qemu_log_mask(LOG_UNIMP, "%s: write to 0x%" HWADDR_PRIx "\n",
-                  TYPE_QCOM_PMIC_ARB, addr);
+    QcomPmicArbState *s = opaque;
+
+    if (addr >= CORE_MAP(0) && addr < CORE_MAP(QCOM_PMIC_ARB_NUM_CHANNELS)) {
+        s->map[(addr - CORE_MAP(0)) / 4] = val & CORE_MAP_WRITABLE;
+        return;
+    }
+    qemu_log_mask(LOG_UNIMP, "%s: write 0x%" PRIx64 " to 0x%"
+                  HWADDR_PRIx "\n", TYPE_QCOM_PMIC_ARB, val, addr);
 }
 
 static uint64_t arb_write_read(void *opaque, hwaddr addr, unsigned size)
@@ -186,7 +460,7 @@ static uint64_t arb_write_read(void *opaque, hwaddr addr, unsigned size)
     QcomPmicArbState *s = opaque;
     unsigned id = addr / WRITE_STRIDE;
 
-    if (id >= ARRAY_SIZE(pmic_peripherals)) {
+    if (id >= QCOM_PMIC_ARB_NUM_CHANNELS) {
         return 0;
     }
     if (addr % WRITE_STRIDE == CHANNEL_IRQ_ENABLE) {
@@ -201,7 +475,7 @@ static void arb_write_write(void *opaque, hwaddr addr, uint64_t val,
     QcomPmicArbState *s = opaque;
     unsigned id = addr / WRITE_STRIDE;
 
-    if (id >= ARRAY_SIZE(pmic_peripherals)) {
+    if (id >= QCOM_PMIC_ARB_NUM_CHANNELS) {
         return;
     }
     if (addr % WRITE_STRIDE == CHANNEL_IRQ_ENABLE) {
@@ -213,24 +487,37 @@ static void arb_write_write(void *opaque, hwaddr addr, uint64_t val,
 }
 
 /* Every processor of the chip has its own set; Android's is the first */
+static QcomPmicChannel *arb_read_channel(QcomPmicArbState *s, hwaddr addr,
+                                         unsigned *id)
+{
+    unsigned reader = addr / READER_STRIDE;
+
+    *id = addr % READER_STRIDE / READ_STRIDE;
+    if (reader >= QCOM_PMIC_ARB_NUM_READERS ||
+        *id >= QCOM_PMIC_ARB_NUM_CHANNELS) {
+        return NULL;
+    }
+    return &s->read_channel[reader * QCOM_PMIC_ARB_NUM_CHANNELS + *id];
+}
+
 static uint64_t arb_read_read(void *opaque, hwaddr addr, unsigned size)
 {
     QcomPmicArbState *s = opaque;
-    unsigned id = addr / READ_STRIDE;
+    unsigned id;
+    QcomPmicChannel *channel = arb_read_channel(s, addr, &id);
 
-    return id < ARRAY_SIZE(pmic_peripherals) ?
-           arb_channel_read(&s->read_channel[id], addr % READ_STRIDE) : 0;
+    return channel ? arb_channel_read(channel, addr % READ_STRIDE) : 0;
 }
 
 static void arb_read_write(void *opaque, hwaddr addr, uint64_t val,
                            unsigned size)
 {
     QcomPmicArbState *s = opaque;
-    unsigned id = addr / READ_STRIDE;
+    unsigned id;
+    QcomPmicChannel *channel = arb_read_channel(s, addr, &id);
 
-    if (id < ARRAY_SIZE(pmic_peripherals)) {
-        arb_channel_write(s, &s->read_channel[id], id, addr % READ_STRIDE,
-                          val, false);
+    if (channel) {
+        arb_channel_write(s, channel, id, addr % READ_STRIDE, val, false);
     }
 }
 
@@ -247,22 +534,128 @@ ARB_OPS(arb_core);
 ARB_OPS(arb_write);
 ARB_OPS(arb_read);
 
+/* The cable and the keys */
+static void arb_update_outside(QcomPmicArbState *s)
+{
+    s->regs[PIN_VOLUME_UP << 8 | PIN_STATUS] = !s->volume_up;
+    s->regs[PIN_VOLUME_UP << 8 | PIN_LEVEL] = !s->volume_up;
+    s->regs[PMIC_POWER_ON << 8 | POWER_ON_KEYS] =
+        s->volume_down ? POWER_ON_KEYS_RESIN : 0;
+    for (int i = 0; i < ARRAY_SIZE(pmic_cable); i++) {
+        s->regs[pmic_cable[i].addr] = s->usb_cable ? pmic_cable[i].value : 0;
+    }
+}
+
+static void arb_set_cable(void *opaque, int n, int level)
+{
+    QcomPmicArbState *s = opaque;
+
+    s->usb_cable = level;
+    arb_update_outside(s);
+}
+
+static const LiveProperty arb_live[] = {
+    { "volume-up", "The key is held", offsetof(QcomPmicArbState, volume_up),
+      0, 1, 0, .boolean = true },
+    { "volume-down", "The key is held", offsetof(QcomPmicArbState, volume_down),
+      0, 1, 0, .boolean = true },
+};
+
+static void arb_live_changed(Object *obj, const LiveProperty *prop)
+{
+    arb_update_outside(QCOM_PMIC_ARB(obj));
+}
+
 static void arb_reset_hold(Object *obj, ResetType type)
 {
     QcomPmicArbState *s = QCOM_PMIC_ARB(obj);
 
     memset(s->write_channel, 0, sizeof(s->write_channel));
     memset(s->read_channel, 0, sizeof(s->read_channel));
+    /* An idle channel is done; the boot loader wants to see that first */
+    for (int i = 0; i < ARRAY_SIZE(s->write_channel); i++) {
+        s->write_channel[i].status = STATUS_DONE;
+    }
+    for (int i = 0; i < ARRAY_SIZE(s->read_channel); i++) {
+        s->read_channel[i].status = STATUS_DONE;
+    }
     memset(s->irq_enable, 0, sizeof(s->irq_enable));
     memset(s->regs, 0, sizeof(s->regs));
-    for (int i = 0; i < QCOM_PMIC_ARB_NUM_SLAVES; i++) {
-        s->regs[i << 16 | PMIC_REVISION4] = 1;
+    memset(s->sequences, 0, sizeof(s->sequences));
+    memset(s->map, 0, sizeof(s->map));
+    for (int i = 0; i < ARRAY_SIZE(pmic_subtypes); i++) {
+        /* A guess; the always-on processor knows older PM6150L chips than 3 */
+        s->regs[i << 16 | PMIC_REVISION4] = i == 4 || i == 5 ? 3 : 1;
         s->regs[i << 16 | PMIC_TYPE] = PMIC_TYPE_QUALCOMM;
         s->regs[i << 16 | PMIC_SUBTYPE] = pmic_subtypes[i];
+    }
+    arb_update_outside(s);
+    s->rtc_offset = 0;
+    s->regs[RTC << 8 | PMIC_PIN_TYPE] = RTC_TYPE;
+    s->regs[RTC << 8 | PMIC_PIN_SUBTYPE] = RTC_SUBTYPE;
+    s->regs[RTC << 8 | RTC_CTRL] = RTC_CTRL_ENABLE;
+    s->regs[RTC_ALARM << 8 | PMIC_PIN_TYPE] = RTC_TYPE;
+    s->regs[RTC_ALARM << 8 | PMIC_PIN_SUBTYPE] = RTC_ALARM_SUBTYPE;
+    for (int i = 0; i < 6; i += 2) {
+        uint8_t *regs = &s->regs[i << 16 | PMIC_POWER_ON << 8];
+
+        regs[PMIC_PIN_TYPE] = POWER_ON_TYPE;
+        regs[PMIC_PIN_SUBTYPE] = i ? POWER_ON_SUBTYPE_SECONDARY :
+                                     POWER_ON_SUBTYPE_PRIMARY;
+        regs[POWER_ON_STATUS] = POWER_ON_STATUS_GOOD;
+    }
+    for (int i = 0; i < ARRAY_SIZE(pmic_others); i++) {
+        uint8_t *regs = &s->regs[pmic_others[i].peripheral << 8];
+
+        regs[PMIC_PIN_TYPE] = pmic_others[i].type;
+        regs[PMIC_PIN_SUBTYPE] = pmic_others[i].subtype;
+    }
+    for (int i = 0; i < ARRAY_SIZE(pmic_supplies); i++) {
+        uint8_t *slave = &s->regs[pmic_supplies[i].slave << 16];
+
+        for (int j = 0; j < pmic_supplies[i].bucks; j++) {
+            uint8_t *regs = &slave[(BUCK_FIRST + j * BUCK_STRIDE) << 8];
+            bool fast = j < pmic_supplies[i].fast_bucks;
+
+            stw_le_p(regs, BUCK_REVISION);
+            regs[PMIC_PIN_TYPE] = fast ? BUCK_FAST_TYPE : BUCK_SLOW_TYPE;
+            regs[PMIC_PIN_SUBTYPE] = fast ? BUCK_FAST_SUBTYPE :
+                                            BUCK_SLOW_SUBTYPE;
+        }
+        for (int j = 0; j < pmic_supplies[i].ldos; j++) {
+            uint8_t *regs = &slave[(LDO_FIRST + j) << 8];
+
+            regs[PMIC_PIN_TYPE] = LDO_TYPE;
+            regs[PMIC_PIN_SUBTYPE] = LDO_SUBTYPE;
+        }
+    }
+    s->regs[CLOCK << 8 | PMIC_PIN_TYPE] = CLOCK_TYPE;
+    s->regs[CLOCK << 8 | PMIC_PIN_SUBTYPE] = CLOCK_SUBTYPE;
+    s->regs[BOB << 8 | PMIC_PIN_TYPE] = BOB_TYPE;
+    s->regs[BOB << 8 | PMIC_PIN_SUBTYPE] = BOB_SUBTYPE;
+    s->regs[BOB << 8 | SUPPLY_ENABLE] = SUPPLY_ENABLE_ON;
+    stw_le_p(&s->regs[PMIC_GAUGE << 8 | GAUGE_VOLTAGE],
+             BATTERY_MV * 1000000ULL / 194637);
+    for (int i = 0; i < ARRAY_SIZE(pmic_adcs); i++) {
+        uint8_t *regs = &s->regs[pmic_adcs[i] << 8];
+
+        regs[PMIC_PIN_TYPE] = ADC_TYPE;
+        regs[PMIC_PIN_SUBTYPE] = ADC_SUBTYPE;
+    }
+    for (int i = 0; i < ARRAY_SIZE(pmic_sequencers); i++) {
+        uint8_t *regs = &s->regs[pmic_sequencers[i] << 8];
+
+        stw_le_p(regs, SEQUENCER_REVISION);
+        regs[PMIC_PIN_TYPE] = SEQUENCER_TYPE;
+        regs[PMIC_PIN_SUBTYPE] = SEQUENCER_SUBTYPE;
+        regs[SEQUENCER_COUNT] = 1;
+        regs[SEQUENCER_FIXED] = SEQUENCER_FIXED_SIZE;
+        regs[SEQUENCER_MEMORY] = SEQUENCER_MEMORY_SIZE;
     }
     for (int i = 0; i < ARRAY_SIZE(pmic_peripherals); i++) {
         uint8_t *regs = &s->regs[pmic_peripherals[i] << 8];
 
+        s->map[i] = pmic_peripherals[i] << 8 | CORE_MAP_IRQ_OWNER;
         if (PMIC_IS_PIN(pmic_peripherals[i])) {
             regs[PMIC_PIN_TYPE] = PMIC_PIN_TYPE_VALUE;
             regs[PMIC_PIN_SUBTYPE] = PMIC_PIN_LOW_VOLTAGE;
@@ -284,6 +677,8 @@ static void arb_init(Object *obj)
     sysbus_init_mmio(sbd, &s->core);
     sysbus_init_mmio(sbd, &s->write);
     sysbus_init_mmio(sbd, &s->read);
+    live_properties_init(obj, arb_live, ARRAY_SIZE(arb_live));
+    qdev_init_gpio_in_named(DEVICE(obj), arb_set_cable, "usb-cable", 1);
 }
 
 static const VMStateDescription arb_channel_vmstate = {
@@ -304,16 +699,24 @@ static const VMStateDescription arb_vmstate = {
     .version_id = 1,
     .minimum_version_id = 1,
     .fields = (const VMStateField[]) {
+        VMSTATE_UINT32_ARRAY(map, QcomPmicArbState,
+                             QCOM_PMIC_ARB_NUM_CHANNELS),
         VMSTATE_STRUCT_ARRAY(write_channel, QcomPmicArbState,
-                             QCOM_PMIC_ARB_NUM_PERIPHERALS, 1,
+                             QCOM_PMIC_ARB_NUM_CHANNELS, 1,
                              arb_channel_vmstate, QcomPmicChannel),
         VMSTATE_STRUCT_ARRAY(read_channel, QcomPmicArbState,
-                             QCOM_PMIC_ARB_NUM_PERIPHERALS, 1,
+                             QCOM_PMIC_ARB_NUM_READERS *
+                             QCOM_PMIC_ARB_NUM_CHANNELS, 1,
                              arb_channel_vmstate, QcomPmicChannel),
+        VMSTATE_UINT32(rtc_offset, QcomPmicArbState),
+        VMSTATE_BOOL(usb_cable, QcomPmicArbState),
         VMSTATE_UINT32_ARRAY(irq_enable, QcomPmicArbState,
-                             QCOM_PMIC_ARB_NUM_PERIPHERALS),
+                             QCOM_PMIC_ARB_NUM_CHANNELS),
         VMSTATE_UINT8_ARRAY(regs, QcomPmicArbState,
                             QCOM_PMIC_ARB_NUM_SLAVES * 0x10000),
+        VMSTATE_UINT32_ARRAY(sequences, QcomPmicArbState,
+                             QCOM_PMIC_ARB_NUM_SLAVES *
+                             QCOM_PMIC_ARB_SEQUENCE_WORDS),
         VMSTATE_END_OF_LIST()
     },
 };
@@ -324,6 +727,8 @@ static void arb_class_init(ObjectClass *klass, const void *data)
 
     dc->desc = "Qualcomm PMIC arbiter";
     dc->vmsd = &arb_vmstate;
+    live_properties_add(klass, arb_live, ARRAY_SIZE(arb_live),
+                        arb_live_changed);
     RESETTABLE_CLASS(klass)->phases.hold = arb_reset_hold;
 }
 

@@ -5,9 +5,10 @@
  *
  * Translates the addresses of devices with ARMv7 short-descriptor tables,
  * which is what kernels for the MSM8916 use, and on later chips with AArch64
- * tables of 4 KiB pages. ARMv7 long descriptors, stage 2 and access
- * permissions are not modelled. Nothing is cached, so invalidations
- * have nothing to do.
+ * tables of 4 KiB pages, also those of a hypervisor (stage 2, alone or after
+ * the first). ARMv7 long descriptors and access permissions are not modelled,
+ * and the tables of stage 1 are read without going through stage 2. Nothing is
+ * cached, so invalidations have nothing to do.
  *
  * Registers: Arm IHI 0062 (SMMU architecture specification).
  */
@@ -31,6 +32,7 @@
 #define CR0_CLIENTPD            BIT(0)
 #define SMMU_IDR0               0x020
 #define IDR0_VALUE              (BIT(30) | BIT(28) | BIT(27) | NUM_MAPPINGS)
+#define IDR0_LATER              (BIT(29) | 15 << 9)
 #define SMMU_IDR1               0x024
 #define IDR1_BANK_PAGES_SHIFT   28
 #define SMMU_IDR2               0x028
@@ -46,7 +48,13 @@
 #define S2CR_TYPE_TRANSLATE     0
 #define S2CR_TYPE_BYPASS        1
 #define S2CR_BANK(v)            extract32(v, 0, 8)
-/* On the second page: whether a bank uses AArch64 tables */
+/* On the second page: which stages a bank translates */
+#define SMMU_CBAR(n)            (BANK_SIZE + (n) * 4)
+#define CBAR_TYPE(v)            extract32(v, 16, 2)
+#define CBAR_TYPE_STAGE2        0
+#define CBAR_TYPE_NESTED        3
+#define CBAR_STAGE2_BANK(v)     extract32(v, 8, 8)
+/* And whether it uses AArch64 tables */
 #define SMMU_CBA2R(n)           (BANK_SIZE + 0x800 + (n) * 4)
 #define CBA2R_VA64              BIT(0)
 /* As many as the Redmi 2's TrustZone looks at */
@@ -63,6 +71,7 @@
 #define TTBCR_N(v)              extract32(v, 0, 3)
 #define TCR_T0SZ(v)             extract32(v, 0, 6)
 #define TCR_EPD0                BIT(7)
+#define TCR_SL0(v)              extract32(v, 6, 2)  /* Only in stage 2 */
 #define TCR_TG0(v)              extract32(v, 14, 2)
 #define CB_PAR                  0x050
 #define PAR_FAULT               BIT(0)
@@ -109,13 +118,21 @@ static bool smmu_is_va64(MsmSmmuState *s, unsigned bank)
     return s->aarch64 && (s->regs[SMMU_CBA2R(bank) / 4] & CBA2R_VA64);
 }
 
+static bool smmu_is_stage2(MsmSmmuState *s, unsigned bank)
+{
+    return s->aarch64 &&
+           CBAR_TYPE(s->regs[SMMU_CBAR(bank) / 4]) == CBAR_TYPE_STAGE2;
+}
+
 /* AArch64 tables with pages of 4 KiB; only the lower half of addresses */
 static bool smmu_walk64(MsmSmmuState *s, unsigned bank, hwaddr addr,
                         hwaddr *out, uint32_t *mask)
 {
+    bool stage2 = smmu_is_stage2(s, bank);
     uint32_t tcr = *smmu_bank_reg(s, bank, CB_TTBCR);
     int bits = 64 - TCR_T0SZ(tcr);
     int level = 4 - DIV_ROUND_UP(bits - 12, 9);
+    bool first = true;
     hwaddr table = ((uint64_t)*smmu_bank_reg(s, bank, CB_TTBR0 + 4) << 32 |
                     *smmu_bank_reg(s, bank, CB_TTBR0)) &
                    MAKE_64BIT_MASK(0, 48) & ~1ULL;
@@ -125,13 +142,21 @@ static bool smmu_walk64(MsmSmmuState *s, unsigned bank, hwaddr addr,
                       tcr);
         return false;
     }
-    if ((tcr & TCR_EPD0) || addr >> bits) {
+    if ((!stage2 && (tcr & TCR_EPD0)) || addr >> bits) {
         return false;
+    }
+    if (stage2) {
+        /* It may start a level later, with several tables in a row */
+        level = 2 - TCR_SL0(tcr);
+        if (level < 0 || bits - (12 + 9 * (3 - level)) > 13) {
+            return false;
+        }
     }
     for (; level <= 3; level++) {
         int shift = 12 + 9 * (3 - level);
         uint64_t desc = address_space_ldq_le(
-            &address_space_memory, table + extract64(addr, shift, 9) * 8,
+            &address_space_memory,
+            table + extract64(addr, shift, first ? 13 : 9) * 8,
             MEMTXATTRS_UNSPECIFIED, NULL);
         hwaddr next = desc & MAKE_64BIT_MASK(12, 36);
 
@@ -145,6 +170,7 @@ static bool smmu_walk64(MsmSmmuState *s, unsigned bank, hwaddr addr,
             return true;
         }
         table = next;
+        first = false;
     }
     return false;
 }
@@ -230,6 +256,8 @@ static IOMMUTLBEntry smmu_translate(IOMMUMemoryRegion *iommu, hwaddr addr,
     uint32_t mask;
     hwaddr out;
     unsigned bank;
+    uint32_t cbar;
+    bool ok;
     int i;
 
     if (s->regs[SMMU_CR0 / 4] & CR0_CLIENTPD) {
@@ -256,10 +284,22 @@ static IOMMUTLBEntry smmu_translate(IOMMUMemoryRegion *iommu, hwaddr addr,
         entry.perm = IOMMU_NONE;
         return entry;
     }
+    /* With both stages, the second translates what the first gives */
     if (!(*smmu_bank_reg(s, bank, CB_SCTLR) & SCTLR_M)) {
-        return entry;
+        out = addr;
+        ok = true;
+    } else {
+        ok = smmu_walk(s, bank, addr, &out, &mask);
     }
-    if (!smmu_walk(s, bank, addr, &out, &mask)) {
+    cbar = s->regs[SMMU_CBAR(bank) / 4];
+    if (ok && s->aarch64 && CBAR_TYPE(cbar) == CBAR_TYPE_NESTED &&
+        CBAR_STAGE2_BANK(cbar) < s->num_banks &&
+        (*smmu_bank_reg(s, CBAR_STAGE2_BANK(cbar), CB_SCTLR) & SCTLR_M)) {
+        bank = CBAR_STAGE2_BANK(cbar);
+        addr = out;
+        ok = smmu_walk(s, bank, addr, &out, &mask);
+    }
+    if (!ok) {
         /* The display and the GPU come here without the big lock */
         BQL_LOCK_GUARD();
 
@@ -302,8 +342,8 @@ static uint64_t smmu_read(void *opaque, hwaddr addr, unsigned size)
         break;
     case SMMU_IDR0:
         if (addr == SMMU_IDR0) {
-            /* Later chips say how many bits a stream number has */
-            return IDR0_VALUE | (s->aarch64 ? 15 << 9 : 0);
+            /* Later chips: stage 2, and how many bits a stream number has */
+            return IDR0_VALUE | (s->aarch64 ? IDR0_LATER : 0);
         }
         break;
     case SMMU_IDR2:

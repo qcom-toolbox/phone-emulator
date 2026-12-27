@@ -1,0 +1,153 @@
+hw/ufs: a replay protected memory block
+
+The RPMB had no size and refused every command. Phones keep there what must
+not be set back, such as whether the bootloader is locked. The memory itself is
+in hw/ufs/rpmb.c, a new file.
+
+--- a/hw/ufs/lu.c
++++ b/hw/ufs/lu.c
+@@ -346,6 +346,43 @@
+     return SCSI_INQUIRY_LEN;
+ }
+ 
++static UfsReqResult ufs_rpmb_scsi_cmd(UfsRequest *req)
++{
++    const uint8_t *cdb = req->req_upiu.sc.cdb;
++    bool out = cdb[0] == UFS_SECURITY_PROTOCOL_OUT;
++    uint32_t len = ldl_be_p(&cdb[6]);
++    uint8_t sense_buf[UFS_SENSE_SIZE];
++    g_autofree UfsRpmbFrame *frames = NULL;
++    bool valid = cdb[1] == UFS_RPMB_PROTOCOL && lduw_be_p(&cdb[2]) == 1 &&
++                 len && len <= UFS_RPMB_MAX_FRAMES * sizeof(*frames);
++
++    if (valid) {
++        if (!ufs_fit_data_buffer(req, len)) {
++            return UFS_REQUEST_MISMATCH_DATA_BUF;
++        }
++        frames = g_malloc0(len);
++        if (out) {
++            if (dma_buf_write(frames, len, NULL, req->sg,
++                              MEMTXATTRS_UNSPECIFIED) != MEMTX_OK) {
++                return UFS_REQUEST_FAIL;
++            }
++            valid = ufs_rpmb_out(&req->hc->rpmb, frames, len);
++        } else {
++            valid = ufs_rpmb_in(&req->hc->rpmb, frames, len);
++            if (valid && dma_buf_read(frames, len, NULL, req->sg,
++                                      MEMTXATTRS_UNSPECIFIED) != MEMTX_OK) {
++                return UFS_REQUEST_FAIL;
++            }
++        }
++    }
++
++    scsi_build_sense(sense_buf, SENSE_CODE(INVALID_FIELD));
++    ufs_build_scsi_response_upiu(req, sense_buf, valid ? 0 : sizeof(sense_buf),
++                                 valid ? len : 0,
++                                 valid ? GOOD : CHECK_CONDITION);
++    return UFS_REQUEST_SUCCESS;
++}
++
+ static UfsReqResult ufs_emulate_scsi_cmd(UfsLu *lu, UfsRequest *req)
+ {
+     uint8_t lun = lu->lun;
+@@ -354,6 +391,12 @@
+     uint8_t scsi_status;
+     int len = 0;
+ 
++    if (lun == UFS_UPIU_RPMB_WLUN &&
++        (req->req_upiu.sc.cdb[0] == UFS_SECURITY_PROTOCOL_IN ||
++         req->req_upiu.sc.cdb[0] == UFS_SECURITY_PROTOCOL_OUT)) {
++        return ufs_rpmb_scsi_cmd(req);
++    }
++
+     switch (req->req_upiu.sc.cdb[0]) {
+     case REPORT_LUNS:
+         len = ufs_emulate_report_luns(req, outbuf, sizeof(outbuf));
+--- a/hw/ufs/trace-events
++++ b/hw/ufs/trace-events
+@@ -61,3 +61,6 @@
+ # HID (Host Initiated Defragmentation)
+ ufs_hid_defrag_operation(uint8_t op, uint8_t state) "HID defrag operation 0x%"PRIx8", new state 0x%"PRIx8""
+ ufs_hid_defrag_progress(uint32_t remaining, uint8_t progress) "HID defrag remaining %"PRIu32", progress %"PRIu8"%%"
++
++# rpmb.c
++ufs_rpmb(uint16_t request, uint16_t address, uint32_t frames, uint16_t result) "request %u, address 0x%x, %u frames, result 0x%x"
+--- a/hw/ufs/ufs.c
++++ b/hw/ufs/ufs.c
+@@ -2371,13 +2371,6 @@
+     return ret;
+ }
+ 
+-static const RpmbUnitDescriptor rpmb_unit_desc = {
+-    .length = sizeof(RpmbUnitDescriptor),
+-    .descriptor_idn = 2,
+-    .unit_index = UFS_UPIU_RPMB_WLUN,
+-    .lu_enable = 0,
+-};
+-
+ static QueryRespCode ufs_read_unit_desc(UfsRequest *req)
+ {
+     UfsHc *u = req->hc;
+@@ -2390,7 +2383,16 @@
+     }
+ 
+     if (lun == UFS_UPIU_RPMB_WLUN) {
+-        memcpy(&req->rsp_upiu.qr.data, &rpmb_unit_desc, rpmb_unit_desc.length);
++        RpmbUnitDescriptor desc = {
++            .length = sizeof(RpmbUnitDescriptor),
++            .descriptor_idn = UFS_QUERY_DESC_IDN_UNIT,
++            .unit_index = UFS_UPIU_RPMB_WLUN,
++            .lu_enable = 1,
++            .logical_block_size = UFS_RPMB_BLOCK_SHIFT,
++            .logical_block_count = cpu_to_be64(u->rpmb.blocks),
++        };
++
++        memcpy(&req->rsp_upiu.qr.data, &desc, sizeof(desc));
+     } else {
+         memcpy(&req->rsp_upiu.qr.data, &u->lus[lun]->unit_desc,
+                sizeof(u->lus[lun]->unit_desc));
+@@ -3343,7 +3345,7 @@
+     u->geometry_desc.min_addr_block_size = 0x8; /* 4KB */
+     u->geometry_desc.max_in_buffer_size = 0x8;
+     u->geometry_desc.max_out_buffer_size = 0x8;
+-    u->geometry_desc.rpmb_read_write_size = 0x40;
++    u->geometry_desc.rpmb_read_write_size = UFS_RPMB_MAX_FRAMES;
+     u->geometry_desc.data_ordering =
+         0x0; /* out-of-order data transfer is not supported */
+     u->geometry_desc.max_context_id_number = 0x5;
+@@ -3467,7 +3469,8 @@
+     u->dev = dev;
+     u->dma_as = dma_as;
+ 
+-    if (!ufs_check_constraints(u, errp)) {
++    if (!ufs_check_constraints(u, errp) ||
++        !ufs_rpmb_realize(&u->rpmb, errp)) {
+         return false;
+     }
+ 
+@@ -3494,6 +3497,7 @@
+ 
+     qemu_bh_delete(u->doorbell_bh);
+     qemu_bh_delete(u->complete_bh);
++    ufs_rpmb_unrealize(&u->rpmb);
+ 
+     for (int i = 0; i < u->params.nutrs; i++) {
+         ufs_clear_req(&u->req_list[i]);
+--- a/hw/ufs/ufs.h
++++ b/hw/ufs/ufs.h
+@@ -16,6 +16,7 @@
+ #include "block/ufs.h"
+ #include "scsi/constants.h"
+ #include "system/dma.h"
++#include "rpmb.h"
+ 
+ #define UFS_MAX_LUS 32
+ #define UFS_MAX_MCQ_QNUM 32
+@@ -192,6 +193,7 @@
+     UfsLu dev_wlu;
+     UfsLu boot_wlu;
+     UfsLu rpmb_wlu;
++    UfsRpmb rpmb;
+     DeviceDescriptor device_desc;
+     GeometryDescriptor geometry_desc;
+     Attributes attributes;

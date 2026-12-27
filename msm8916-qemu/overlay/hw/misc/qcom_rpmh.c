@@ -5,18 +5,21 @@
  *
  * Software writes a set of commands into a "TCS" and triggers it. The
  * always-on processor then changes voltages, power levels and bus speeds, and
- * answers. Here every request is accepted at once and only remembered; its
- * firmware does not run.
+ * answers. Here every request is accepted at once and only remembered, also
+ * when that processor runs its own program (qcom_aop.c).
  *
  * Registers and the command database's format: drivers/soc/qcom/rpmh-rsc.c and
- * cmd-db.c in Linux. The database of the phone has never been seen, so
+ * cmd-db.c in Linux. The phone's firmware brings its own database. The one here
+ * is for a kernel that is started without the firmware, so
  *  - names are those that Linux looks for on the SM6350 and SM7225;
  *  - addresses, power levels and bus parameters are made up.
  */
 
 #include "qemu/osdep.h"
 #include "hw/misc/qcom_rpmh.h"
+#include "qapi/error.h"
 #include "hw/core/irq.h"
+#include "hw/core/qdev-properties.h"
 #include "migration/vmstate.h"
 #include "qemu/bitops.h"
 #include "qemu/bswap.h"
@@ -25,6 +28,12 @@
 /* Registers of a "DRV", the interface of one user */
 #define DRV_ID              0x00
 #define DRV_ID_VALUE        0x00020700  /* Linux knows no other before 3.0 */
+/*
+ * Its sequencer, for sleep, which does not run here. The always-on processor
+ * needs room for its program: four steps in each word. The sizes are guesses.
+ */
+#define DRV_SEQUENCER       0x08
+#define DRV_SEQUENCER_VALUE (4 << 24 | 32 << 16 | 4 << 8 | 16)
 #define DRV_CONFIG          0x0c
 #define DRV_TCS_BASE        0xd00
 #define DRV_IRQ_ENABLE      (DRV_TCS_BASE + 0x00)
@@ -47,8 +56,9 @@
 #define TCS_CMD_STATUS      0x0c
 #define TCS_CMD_STATUS_DONE (BIT(8) | BIT(16))
 #define TCS_CMD_RESPONSE    0x10
-#define NUM_TCS             9
-#define NUM_COMMANDS        16u
+/* What fits in the registers */
+#define MAX_TCS             32
+#define MAX_COMMANDS        31
 
 static void rpmh_update_irq(QcomRpmhState *s, unsigned drv)
 {
@@ -62,7 +72,7 @@ static void rpmh_run(QcomRpmhState *s, unsigned drv, unsigned tcs)
     uint32_t *regs = &s->regs[(drv * QCOM_RPMH_DRV_SIZE + DRV_TCS_BASE +
                                tcs * TCS_SIZE) / 4];
 
-    for (unsigned i = 0; i < NUM_COMMANDS; i++) {
+    for (unsigned i = 0; i < s->num_commands; i++) {
         uint32_t *cmd = &regs[TCS_CMD(i) / 4];
         uint32_t resource = extract32(cmd[TCS_CMD_ADDR / 4], 2, 18);
 
@@ -89,17 +99,19 @@ static uint64_t rpmh_read(void *opaque, hwaddr addr, unsigned size)
     switch (offset) {
     case DRV_ID:
         return DRV_ID_VALUE;
+    case DRV_SEQUENCER:
+        return DRV_SEQUENCER_VALUE;
     case DRV_CONFIG:
-        val = NUM_COMMANDS << 27;
-        for (int i = 0; i < QCOM_RPMH_NUM_DRVS; i++) {
-            val |= NUM_TCS << (6 * i);
+        val = (uint32_t)s->num_commands << 27;
+        for (int i = 0; i < s->num_drvs; i++) {
+            val |= s->num_tcs << (6 * i);
         }
         return val;
     case DRV_IRQ_STATUS:
         return s->irq_status[drv];
     }
     if (offset >= DRV_TCS_BASE &&
-        offset < DRV_TCS_BASE + NUM_TCS * TCS_SIZE &&
+        offset < DRV_TCS_BASE + s->num_tcs * TCS_SIZE &&
         (offset - DRV_TCS_BASE) % TCS_SIZE == TCS_STATUS) {
         return TCS_STATUS_IDLE;
     }
@@ -119,7 +131,7 @@ static void rpmh_write(void *opaque, hwaddr addr, uint64_t val, unsigned size)
     } else {
         s->regs[addr / 4] = val;
         if (offset >= DRV_TCS_BASE &&
-            offset < DRV_TCS_BASE + NUM_TCS * TCS_SIZE &&
+            offset < DRV_TCS_BASE + s->num_tcs * TCS_SIZE &&
             (offset - DRV_TCS_BASE) % TCS_SIZE == TCS_CONTROL &&
             (val & start) == start && (old & start) != start) {
             rpmh_run(s, drv, (offset - DRV_TCS_BASE) / TCS_SIZE);
@@ -266,17 +278,29 @@ static void rpmh_reset_hold(Object *obj, ResetType type)
     memset(s->resources, 0, sizeof(s->resources));
 }
 
-static void rpmh_init(Object *obj)
+static void rpmh_realize(DeviceState *dev, Error **errp)
 {
-    QcomRpmhState *s = QCOM_RPMH(obj);
+    QcomRpmhState *s = QCOM_RPMH(dev);
 
-    memory_region_init_io(&s->iomem, obj, &rpmh_ops, s, TYPE_QCOM_RPMH,
-                          QCOM_RPMH_NUM_DRVS * QCOM_RPMH_DRV_SIZE);
-    sysbus_init_mmio(SYS_BUS_DEVICE(obj), &s->iomem);
-    for (int i = 0; i < QCOM_RPMH_NUM_DRVS; i++) {
-        sysbus_init_irq(SYS_BUS_DEVICE(obj), &s->irq[i]);
+    if (!s->num_drvs || s->num_drvs > QCOM_RPMH_NUM_DRVS ||
+        s->num_tcs > MAX_TCS || s->num_commands > MAX_COMMANDS) {
+        error_setg(errp, "too many or no users, sets or commands");
+        return;
+    }
+    memory_region_init_io(&s->iomem, OBJECT(dev), &rpmh_ops, s, TYPE_QCOM_RPMH,
+                          s->num_drvs * QCOM_RPMH_DRV_SIZE);
+    sysbus_init_mmio(SYS_BUS_DEVICE(dev), &s->iomem);
+    for (int i = 0; i < s->num_drvs; i++) {
+        sysbus_init_irq(SYS_BUS_DEVICE(dev), &s->irq[i]);
     }
 }
+
+static const Property rpmh_properties[] = {
+    DEFINE_PROP_UINT32("num-drvs", QcomRpmhState, num_drvs,
+                       QCOM_RPMH_NUM_DRVS),
+    DEFINE_PROP_UINT32("num-tcs", QcomRpmhState, num_tcs, 9),
+    DEFINE_PROP_UINT32("num-commands", QcomRpmhState, num_commands, 16),
+};
 
 static const VMStateDescription rpmh_vmstate = {
     .name = TYPE_QCOM_RPMH,
@@ -297,7 +321,9 @@ static void rpmh_class_init(ObjectClass *klass, const void *data)
     DeviceClass *dc = DEVICE_CLASS(klass);
 
     dc->desc = "Qualcomm RPMh";
+    dc->realize = rpmh_realize;
     dc->vmsd = &rpmh_vmstate;
+    device_class_set_props(dc, rpmh_properties);
     RESETTABLE_CLASS(klass)->phases.hold = rpmh_reset_hold;
 }
 
@@ -306,7 +332,6 @@ static const TypeInfo rpmh_types[] = {
         .name = TYPE_QCOM_RPMH,
         .parent = TYPE_SYS_BUS_DEVICE,
         .instance_size = sizeof(QcomRpmhState),
-        .instance_init = rpmh_init,
         .class_init = rpmh_class_init,
     },
 };

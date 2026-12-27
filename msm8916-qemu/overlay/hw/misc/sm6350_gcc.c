@@ -16,22 +16,26 @@
 #include "qemu/bitops.h"
 #include "qemu/module.h"
 
-/* PLLs. Software votes for them in one register */
+/* PLLs. Each processor or program that starts them has a register to vote */
 #define PLL_MODE            0x00
-/* Votes switch the PLL. Assumed to be set up by the bootloader */
+#define PLL_MODE_OUTPUT     BIT(0)
+/* Votes switch the PLL. Assumed to be set up if there is no bootloader */
 #define PLL_MODE_VOTED      BIT(20)
 #define PLL_MODE_ACTIVE     BIT(30)
 #define PLL_MODE_LOCKED     BIT(31)
 #define PLL_L_VAL           0x04
 #define PLL_USER_CTL        0x0c
 #define PLL_FRAC            0x38
-#define PLL_VOTE            0x52010
+
+static const uint32_t gcc_pll_votes[] = { 0x52010, 0x57010, 0x5c010 };
 
 #define CBCR_ENABLE         BIT(0)
 #define CBCR_CLK_OFF        BIT(31)
 #define GDSCR_COLLAPSE      BIT(0)
 #define GDSCR_POWER_ON      BIT(31)
 #define RCGR_UPDATE         BIT(0)
+#define STARTED_ENABLE      BIT(0)
+#define STARTED_RUNS        BIT(31)
 
 static const struct {
     uint32_t base;
@@ -41,11 +45,23 @@ static const struct {
     uint32_t user_ctl;          /* Dividers of the even and odd outputs */
 } gcc_plls[] = {
     { 0x0000, BIT(0), 31, 0x4000, 0x3100 },     /* 600 MHz */
+    /* Only used by XBL, which sets them up */
+    { 0x1000, BIT(1) }, { 0x2000, BIT(2) }, { 0x3000, BIT(3) },
+    { 0x4000, BIT(4) }, { 0x5000, BIT(5) }, { 0x8000, BIT(8) },
     { 0x6000, BIT(6), 40, 0, 0x100 },           /* 768 MHz */
     { 0x7000, BIT(7), 42, 0, 0 },               /* 806.4 MHz */
 };
 
-static const uint32_t gcc_gdscs[] = { 0x1a004, 0x3a004, 0xb7040, 0xb7044 };
+static const uint32_t gcc_gdscs[] = {
+    0x1a004, 0x3a004, 0xb7040, 0xb7044,
+    0x40004,                    /* Used by XBL; its purpose is not known */
+};
+
+/*
+ * Started by bit 0, and running once bit 31 is set. The always-on processor
+ * uses these; what they are is not known.
+ */
+static const uint32_t gcc_started[] = { 0xb9060 };
 
 /*
  * Clock gates with their own switch. The others follow votes in shared
@@ -60,12 +76,14 @@ static const uint32_t gcc_branches[] = {
     0x4d008, 0x4d00c, 0x8c000, 0x8c010,
 };
 
-/* Clock sources, which take over a new setting on command */
+/* Clock sources, which take over a new setting on command. Some only in XBL */
 static const uint32_t gcc_sources[] = {
-    0x1a01c, 0x1a034, 0x1a060, 0x2000c, 0x21148, 0x21278, 0x213a8, 0x214d8,
-    0x21608, 0x21738, 0x22018, 0x22148, 0x22278, 0x223a8, 0x224d8, 0x22608,
-    0x23010, 0x30014, 0x37004, 0x38004, 0x39004, 0x3a01c, 0x3a048, 0x3a060,
-    0x3a0b0, 0x4b00c, 0x4b024,
+    0x10008, 0x1014c, 0x10288, 0x11034, 0x11160, 0x14010, 0x1a01c, 0x1a034,
+    0x1a060, 0x2000c, 0x21148, 0x21278, 0x213a8, 0x214d8, 0x21608, 0x21738,
+    0x22018, 0x22148, 0x22278, 0x223a8, 0x224d8, 0x22608, 0x23010, 0x29030,
+    0x2b010, 0x2d03c, 0x2d168, 0x2d2a4, 0x2d3d0, 0x30014, 0x3015c, 0x37004,
+    0x38004, 0x39004, 0x3a01c, 0x3a048, 0x3a060, 0x3a0b0, 0x3e02c, 0x41010,
+    0x4114c, 0x42010, 0x4501c, 0x4b00c, 0x4b024,
 };
 
 static bool gcc_find(const uint32_t *list, size_t len, uint32_t addr)
@@ -78,19 +96,36 @@ static bool gcc_find(const uint32_t *list, size_t len, uint32_t addr)
     return false;
 }
 
+static bool gcc_pll_on(Sm6350GccState *s, int i)
+{
+    uint32_t mode = s->regs[(gcc_plls[i].base + PLL_MODE) / 4];
+
+    if (!(mode & PLL_MODE_VOTED)) {
+        return mode & PLL_MODE_OUTPUT;
+    }
+    for (int j = 0; j < ARRAY_SIZE(gcc_pll_votes); j++) {
+        if (s->regs[gcc_pll_votes[j] / 4] & gcc_plls[i].vote) {
+            return true;
+        }
+    }
+    return false;
+}
+
 static uint64_t gcc_read(void *opaque, hwaddr addr, unsigned size)
 {
     Sm6350GccState *s = opaque;
     uint32_t val = s->regs[addr / 4];
 
     for (int i = 0; i < ARRAY_SIZE(gcc_plls); i++) {
-        if (addr == gcc_plls[i].base + PLL_MODE &&
-            (s->regs[PLL_VOTE / 4] & gcc_plls[i].vote)) {
+        if (addr == gcc_plls[i].base + PLL_MODE && gcc_pll_on(s, i)) {
             return val | PLL_MODE_ACTIVE | PLL_MODE_LOCKED;
         }
     }
     if (gcc_find(gcc_gdscs, ARRAY_SIZE(gcc_gdscs), addr)) {
         return val & GDSCR_COLLAPSE ? val : val | GDSCR_POWER_ON;
+    }
+    if (gcc_find(gcc_started, ARRAY_SIZE(gcc_started), addr)) {
+        return val & STARTED_ENABLE ? val | STARTED_RUNS : val;
     }
     if (gcc_find(gcc_branches, ARRAY_SIZE(gcc_branches), addr)) {
         return val & CBCR_ENABLE ? val : val | CBCR_CLK_OFF;

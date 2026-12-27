@@ -78,13 +78,19 @@ config FAIRPHONE4
     depends on TCG && AARCH64
     select ARM_GIC
     select HEX_QTIMER
+    select MSM_CE
     select MSM_SMMU
+    select ARM_V7M
+    select QCOM_BAM
+    select QCOM_DWC3_UDC
     select QCOM_GENI_UART
     select QCOM_PMIC_ARB
     select QCOM_RPMH
     select QCOM_UFS
     select SM6350_GCC
     select SM6350_TLMM
+    select SM7225_OTHER
+    select QCOM_PKA
     select UNIMP'
 device() { # directory symbol sources [selected symbols]
     add "$1/Kconfig" "config $2\$" "
@@ -113,19 +119,29 @@ device hw/misc MSM8916_RPM "'msm8916_rpm.c'"
 device hw/misc MSM_CE "'msm_ce.c'"
 device hw/gpio SM6350_TLMM "'sm6350_tlmm.c'"
 device hw/gpio MSM8916_TLMM "'msm8916_tlmm.c'"
+device hw/misc QCOM_PKA "'qcom_pka.c'"
 device hw/misc QCOM_PMIC_ARB "'qcom_pmic_arb.c'"
 device hw/misc QCOM_RPMH "'qcom_rpmh.c'"
 device hw/misc SM6350_GCC "'sm6350_gcc.c'"
+device hw/misc SM7225_OTHER "'sm7225_other.c'"
 device hw/misc MSM8916_GCC "'msm8916_gcc.c'"
 device hw/misc MSM8916_MPM "'msm8916_mpm.c'"
 device hw/misc MSM_SMMU "'msm_smmu.c'"
 device hw/misc MSM_SPMI "'msm_spmi_arb.c', 'pm8916.c'"
 device hw/ufs QCOM_UFS "'qcom_ufs.c'" UFS
-device hw/usb MSM_CI_UDC "'msm_ci_udc.c'"
+add hw/ufs/meson.build "'rpmb.c'" \
+    "system_ss.add(when: 'CONFIG_UFS', if_true: files('rpmb.c'))"
+add hw/usb/Kconfig 'config USBIP_EXPORT' '
+config USBIP_EXPORT
+    bool'
+add hw/usb/meson.build CONFIG_USBIP_EXPORT \
+    "system_ss.add(when: 'CONFIG_USBIP_EXPORT', if_true: files('usbip_export.c'))"
+device hw/usb MSM_CI_UDC "'msm_ci_udc.c'" USBIP_EXPORT
+device hw/usb QCOM_DWC3_UDC "'qcom_dwc3_udc.c'" USBIP_EXPORT
 device hw/sd MSM_SDHCI "'msm_sdhci.c'" SDHCI
 # arm_common_ss is consumed at the end of this file, so insert before that
 grep -q CONFIG_MSM8916 hw/arm/meson.build || sed -i \
-    "/CONFIG_FSL_IMX8MM_EVK/a arm_common_ss.add(when: 'CONFIG_MSM8916', if_true: files('msm8916.c'))\narm_common_ss.add(when: 'CONFIG_MSM8916_BOARDS', if_true: files('msm8916_boards.c'))\narm_common_ss.add(when: 'CONFIG_FAIRPHONE4', if_true: files('fairphone4.c'))" \
+    "/CONFIG_FSL_IMX8MM_EVK/a arm_common_ss.add(when: 'CONFIG_MSM8916', if_true: files('msm8916.c'))\narm_common_ss.add(when: 'CONFIG_MSM8916_BOARDS', if_true: files('msm8916_boards.c'))\narm_common_ss.add(when: 'CONFIG_FAIRPHONE4', if_true: files('fairphone4.c', 'qcom_aop.c'))" \
     hw/arm/meson.build
 
 # Optimised for this computer: the phone is slow enough as it is
