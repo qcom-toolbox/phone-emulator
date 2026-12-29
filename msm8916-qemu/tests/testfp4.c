@@ -425,4 +425,5 @@ void main(void)
     }
     check("uart: receives with SPI 356", ok);
     puts_(failures ? "RESULT: FAIL\r\n" : "RESULT: PASS\r\n");
+    R(0x0c264000) = 0;                      /* Power off */
 }

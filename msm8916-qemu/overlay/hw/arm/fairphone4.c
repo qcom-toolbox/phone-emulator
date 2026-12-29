@@ -164,6 +164,7 @@
 #define FP4_GICD_BASE       0x17a00000
 #define FP4_GICR_BASE       0x17a60000
 #define FP4_QTIMER_BASE     0x17c20000
+#define FP4_PS_HOLD         0x0c264000
 #define FP4_RAM_BASE        0x80000000ULL
 #define FP4_RAM_MAX         (8 * GiB)
 
@@ -739,6 +740,7 @@ static DeviceState *fp4_create_power(MachineState *machine, DeviceState *gic)
     sysbus_mmio_map(SYS_BUS_DEVICE(dev), 1, FP4_PMIC_WRITE_BASE);
     sysbus_mmio_map(SYS_BUS_DEVICE(dev), 2, FP4_PMIC_READ_BASE);
     sysbus_mmio_map(SYS_BUS_DEVICE(dev), 3, FP4_PMIC_IRQS_BASE);
+    sysbus_mmio_map(SYS_BUS_DEVICE(dev), 4, FP4_PS_HOLD);
 
     if (!machine->firmware) {
         db = qcom_rpmh_command_db(&size);

@@ -98,13 +98,16 @@ class Fairphone(phone_gui.Machine):
     def rest(self, phone):
         """Switches off what waits for chips that are not emulated.
 
-        Android ends and restarts these programs without end. They can be
-        switched on again in the phone's settings.
+        Android ends and restarts these programs without end. It starts the
+        one for NFC even if it is disabled, so that is removed for the user:
+        "cmd package install-existing com.android.nfc" brings it back.
+        Bluetooth can be switched on again in the phone's settings.
         """
         try:
-            self.shell(phone, "pm list packages -d | grep -q com.android.nfc "
-                       "|| { pm disable-user --user 0 com.android.nfc; "
-                       "cmd bluetooth_manager disable; }", 60)
+            self.shell(phone, "if pm list packages --user 0 | "
+                       "grep -q com.android.nfc; then "
+                       "pm uninstall -k --user 0 com.android.nfc; "
+                       "cmd bluetooth_manager disable; fi", 60)
         except (OSError, self.tests.UsbError):
             pass                    # At the next start, then
 

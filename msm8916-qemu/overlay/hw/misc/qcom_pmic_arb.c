@@ -27,6 +27,7 @@
 #include "qemu/log.h"
 #include "qemu/module.h"
 #include "qemu/timer.h"
+#include "system/runstate.h"
 
 #define CORE_VERSION        0x000
 #define CORE_VERSION_VALUE  0x50000000
@@ -96,6 +97,15 @@
 /* XBL only reads this, and goes on if bit 2 is set; what it means is unknown */
 #define POWER_ON_STATUS             0xda
 #define POWER_ON_STATUS_GOOD        BIT(2)
+
+/* What happens when the phone's chip lets go of the line that keeps it on */
+#define POWER_ON_PS_HOLD_TYPE       0x5a
+#define   PS_HOLD_TYPE_MASK             0xf
+#define   PS_HOLD_WARM                  1
+#define   PS_HOLD_HARD                  7
+#define   PS_HOLD_HARD_ALL              8
+#define POWER_ON_PS_HOLD_ENABLE     0x5b
+#define   PS_HOLD_ENABLE                BIT(7)
 
 /*
  * Others that XBL looks for by type and by subtype, of which it needs a driver
@@ -806,6 +816,38 @@ static void arb_reset_hold(Object *obj, ResetType type)
     }
 }
 
+static uint64_t ps_hold_read(void *opaque, hwaddr addr, unsigned size)
+{
+    return 1;
+}
+
+static void ps_hold_write(void *opaque, hwaddr addr, uint64_t val,
+                          unsigned size)
+{
+    QcomPmicArbState *s = opaque;
+    const uint8_t *regs = &s->regs[PMIC_POWER_ON << 8];
+    unsigned type = regs[POWER_ON_PS_HOLD_TYPE] & PS_HOLD_TYPE_MASK;
+
+    if (val & 1) {
+        return;
+    }
+    if (regs[POWER_ON_PS_HOLD_ENABLE] & PS_HOLD_ENABLE &&
+        (type == PS_HOLD_WARM || type == PS_HOLD_HARD ||
+         type == PS_HOLD_HARD_ALL)) {
+        qemu_system_reset_request(SHUTDOWN_CAUSE_GUEST_RESET);
+    } else {
+        qemu_system_shutdown_request(SHUTDOWN_CAUSE_GUEST_SHUTDOWN);
+    }
+}
+
+static const MemoryRegionOps ps_hold_ops = {
+    .read = ps_hold_read,
+    .write = ps_hold_write,
+    .endianness = DEVICE_LITTLE_ENDIAN,
+    .impl.min_access_size = 4,
+    .impl.max_access_size = 4,
+};
+
 static void arb_init(Object *obj)
 {
     QcomPmicArbState *s = QCOM_PMIC_ARB(obj);
@@ -823,6 +865,9 @@ static void arb_init(Object *obj)
     memory_region_init_io(&s->irqs, obj, &arb_irqs_ops, s,
                           "qcom-pmic-arb.irqs", QCOM_PMIC_ARB_IRQS_SIZE);
     sysbus_init_mmio(sbd, &s->irqs);
+    memory_region_init_io(&s->ps_hold, obj, &ps_hold_ops, s,
+                          "qcom-pmic-arb.ps-hold", 4);
+    sysbus_init_mmio(sbd, &s->ps_hold);
     sysbus_init_irq(sbd, &s->irq);
     live_properties_init(obj, arb_live, ARRAY_SIZE(arb_live));
     qdev_init_gpio_in_named(DEVICE(obj), arb_set_cable, "usb-cable", 1);

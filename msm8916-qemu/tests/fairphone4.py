@@ -37,9 +37,13 @@ with tempfile.TemporaryDirectory() as tmp:
             p.stdin.flush()
             sent = True
         time.sleep(0.02)
-    time.sleep(0.1)
+    try:
+        off = p.wait(5) == 0
+    except subprocess.TimeoutExpired:
+        off = False
     out += p.stdout.read() or b""
     p.kill()
     p.wait()
     print(out.decode(errors="replace").strip())
-    sys.exit(b"RESULT: PASS" not in out or b"FAIL" in out)
+    print("PASS" if off else "FAIL", "power: goes off")
+    sys.exit(b"RESULT: PASS" not in out or b"FAIL" in out or not off)
