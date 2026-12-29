@@ -113,6 +113,11 @@ static const struct {
     { 0x216, 0x02, 0x07 },
     /* Watches the battery, and measures its charge */
     { 0x21d, 0x09, 0x07 }, { 0x248, 0x0d, 0x04 },
+    /*
+     * Memory for the drivers of the charger and of the gauge. That of the
+     * gauge does not start without; empty, it says that the charge is unknown.
+     */
+    { 0x2b0, 0x2e, 0x01 }, { 0x2b1, 0x2e, 0x01 },
     /* PM6150L: patterns and channels of the light, and its driver */
     { 0x5b0, 0x13, 0x10 }, { 0x5b1, 0x13, 0x02 }, { 0x5b2, 0x13, 0x02 },
     { 0x5b3, 0x13, 0x02 }, { 0x5d0, 0x19, 0x01 },
@@ -207,10 +212,23 @@ static const struct {
 #define RTC_CTRL_ENABLE     BIT(7)
 #define RTC_READ            0x48
 
-/* The battery's voltage at 194.637 uV a step, as XBL reads it */
+/*
+ * The gauge of the battery, whose voltages are 194.637 uV a step. XBL reads the
+ * last one. Android's driver takes the charge from the one that was measured
+ * when the phone was switched on, and else from the last one at rest: if they
+ * are 0, the battery is empty, and Android switches the phone off.
+ */
 #define PMIC_GAUGE          0x248
+#define GAUGE_STATUS        0x08
+#define GAUGE_STATUS_BATTERY BIT(0)
+#define GAUGE_VOLTAGE_ON    0x70
+#define GAUGE_VOLTAGE_REST  0x74
 #define GAUGE_VOLTAGE       0xc0
 #define BATTERY_MV          3900
+
+static const uint8_t gauge_voltages[] = {
+    GAUGE_VOLTAGE_ON, GAUGE_VOLTAGE_REST, GAUGE_VOLTAGE,
+};
 
 /*
  * The converter of a chip measures at once. Registers and channels are those
@@ -756,8 +774,11 @@ static void arb_reset_hold(Object *obj, ResetType type)
     s->regs[BOB << 8 | PMIC_PIN_TYPE] = BOB_TYPE;
     s->regs[BOB << 8 | PMIC_PIN_SUBTYPE] = BOB_SUBTYPE;
     s->regs[BOB << 8 | SUPPLY_ENABLE] = SUPPLY_ENABLE_ON;
-    stw_le_p(&s->regs[PMIC_GAUGE << 8 | GAUGE_VOLTAGE],
-             BATTERY_MV * 1000000ULL / 194637);
+    s->regs[PMIC_GAUGE << 8 | GAUGE_STATUS] = GAUGE_STATUS_BATTERY;
+    for (int i = 0; i < ARRAY_SIZE(gauge_voltages); i++) {
+        stw_le_p(&s->regs[PMIC_GAUGE << 8 | gauge_voltages[i]],
+                 BATTERY_MV * 1000000ULL / 194637);
+    }
     for (int i = 0; i < ARRAY_SIZE(pmic_adcs); i++) {
         uint8_t *regs = &s->regs[pmic_adcs[i] << 8];
 

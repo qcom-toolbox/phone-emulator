@@ -79,7 +79,7 @@ def free_port():
 class Phone:
     """The phone with the disks of a folder, until the end of "with" """
 
-    def __init__(self, folder, tmp, keep, volume_down=False):
+    def __init__(self, folder, tmp, keep, volume_down=False, more=()):
         self.port, self.tmp = free_port(), Path(tmp)
         snapshot = "off" if keep else "on"
         for name in "qmp", "uart":
@@ -101,7 +101,7 @@ class Phone:
                         f"snapshot={snapshot}", "-device",
                         f"ufs-lu,drive=lun{lun},lun={lun},"
                         f"boot-lun-id={lun if lun in (1, 2) else 0}"]
-        self.process = subprocess.Popen(command)
+        self.process = subprocess.Popen([*command, *more])
         self.monitor = Monitor(f"{tmp}/qmp")
 
     def __enter__(self):
@@ -167,8 +167,18 @@ def unlock(phone):
     fastboot = phone.fastboot()
     fastboot.cmd("flashing unlock")
     end = time.monotonic() + 60
+    marked = time.monotonic()
     while time.monotonic() < end:
         bar = phone.bar()
+        if bar is not None:
+            marked = time.monotonic()
+        elif time.monotonic() > marked + 5:
+            # On a busy computer the question can come without a marked entry.
+            # The keys work all the same, and the first one shows it.
+            phone.key("volume-down", True)
+            time.sleep(0.3)
+            phone.key("volume-down", False)
+            marked = time.monotonic()
         if bar == 1:
             time.sleep(0.5)
             if phone.bar() != 1:

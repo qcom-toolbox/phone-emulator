@@ -5,8 +5,9 @@
  *
  * Models one video-mode display: source pipes, layer mixer 0 with alpha
  * blending, the timing engine of interface 1 with its vsync interrupt, and
- * DSI command transfers to and from the panel. Not modelled: YUV formats,
- * compressed and tiled pictures, colour processing, writeback, the cursor,
+ * DSI command transfers to and from the panel. Compressed pictures (UBWC) are
+ * read as tiles only, as the model of the graphics processor stores them. Not
+ * modelled: YUV formats, colour processing, writeback, the cursor,
  * command-mode panels, DisplayPort and, on the SM6350, more than one picture
  * for each pipe.
  *
@@ -16,6 +17,7 @@
 
 #include "qemu/osdep.h"
 #include "hw/display/msm_mdss.h"
+#include "hw/display/msm_tiles.h"
 #include "hw/core/irq.h"
 #include "hw/core/qdev-properties.h"
 #include "migration/vmstate.h"
@@ -78,6 +80,14 @@
 #define FORMAT_ALPHA_ENABLE     BIT(8)
 #define FORMAT_SOLID_FILL       BIT(22)
 #define FORMAT_YUV              BIT(15)
+#define FORMAT_FRAME(v)         extract32(v, 30, 2) /* 0: lines, not tiles */
+
+/*
+ * Copies tables, such as those for colors, to registers. The model has no use
+ * for them, but Android waits for the end of each copy, up to 20 ms.
+ */
+#define LUT_DMA_STATUS          0xac160
+#define LUT_DMA_STATUS_DONE     0x1fff0000
 
 #define MDP_INTF1               0x6b800
 #define INTF_TIMING_ENGINE_EN   0x000
@@ -449,8 +459,15 @@ static unsigned mdss_source_line(const MsmMdssLayer *l, unsigned y)
     return l->op_mode & OP_MODE_FLIP_UD ? sh - 1 - sy : sy;
 }
 
+/* Lines that a row of tiles has, 4 blocks high */
+static unsigned mdss_tile_rows(const MsmTiles *t)
+{
+    return 4u << t->shift_y;
+}
+
 /*
- * Copy what a layer shows, or return NULL if that is nothing. This needs the
+ * Copy what a layer shows, or return NULL if that is nothing. Tiled pictures
+ * stay tiled: sorting takes time. This needs the
  * big lock: the guest may free the memory as soon as it has seen the vertical
  * sync after showing something else, and a read would then be a fault that
  * hardware does not have.
@@ -477,6 +494,21 @@ static uint8_t *mdss_fetch_layer(MsmMdssState *s, const MsmMdssLayer *l)
                       TYPE_MSM_MDSS, l->format);
         return NULL;
     }
+    if (FORMAT_FRAME(l->format) && !(l->format & FORMAT_SOLID_FILL)) {
+        MsmTiles t = msm_tiles(l->stride, bpp);
+        unsigned rows = mdss_tile_rows(&t), y = extract32(l->src_xy, 16, 16);
+        unsigned first = y / rows;
+        size_t row = (size_t)rows * l->stride;
+        size_t size = (DIV_ROUND_UP(y + sh, rows) - first) * row;
+
+        if ((extract32(l->src_xy, 0, 16) + sw) * bpp > l->stride) {
+            return NULL;
+        }
+        src = g_malloc0(size);
+        dma_memory_read(&s->dma_as, l->addr + first * row, src, size,
+                        MEMTXATTRS_UNSPECIFIED);
+        return src;
+    }
     src = g_malloc0((size_t)sw * sh * bpp);
     if (l->format & FORMAT_SOLID_FILL) {
         return src;
@@ -494,6 +526,29 @@ static uint8_t *mdss_fetch_layer(MsmMdssState *s, const MsmMdssLayer *l)
     return src;
 }
 
+/* One line of what mdss_fetch_layer() copied */
+static const uint8_t *mdss_line(const MsmMdssLayer *l, const uint8_t *mem,
+                                unsigned line, uint8_t *buf)
+{
+    unsigned bpp = extract32(l->format, 9, 2) + 1;
+    unsigned sw = extract32(l->src_size, 0, 16);
+    unsigned sx = extract32(l->src_xy, 0, 16);
+    unsigned sy = extract32(l->src_xy, 16, 16);
+    MsmTiles t;
+    size_t skipped;
+
+    if (!FORMAT_FRAME(l->format)) {
+        return mem + (size_t)line * sw * bpp;
+    }
+    t = msm_tiles(l->stride, bpp);
+    skipped = (size_t)ROUND_DOWN(sy, mdss_tile_rows(&t)) * l->stride;
+    for (unsigned x = 0; x < sw; x++) {
+        memcpy(buf + x * bpp,
+               mem + msm_tiles_offset(&t, sx + x, sy + line) - skipped, bpp);
+    }
+    return buf;
+}
+
 /* Runs without the big lock, on copies of the registers and the memory */
 static void mdss_draw_layer(const MsmMdssLayer *l, const uint8_t *mem,
                             MdssPixel *fb, unsigned width, unsigned height)
@@ -509,6 +564,7 @@ static void mdss_draw_layer(const MsmMdssLayer *l, const uint8_t *mem,
     uint32_t op = l->blend_op & 0xf0f;
     bool over = (op == 0x600 || op == 0x602) && l->fg_alpha == 0xff;
     g_autofree MdssPixel *src = NULL, *row = NULL;
+    g_autofree uint8_t *sorted = g_malloc((size_t)sw * bpp);
     unsigned loaded = UINT_MAX, n = MIN(dw, width - dx);
 
     src = g_new(MdssPixel, sw);
@@ -527,7 +583,7 @@ static void mdss_draw_layer(const MsmMdssLayer *l, const uint8_t *mem,
         MdssPixel *out = fb + (dy + y) * width + dx;
 
         if (!solid && sy != loaded) {
-            const uint8_t *line = mem + (size_t)sy * sw * bpp;
+            const uint8_t *line = mdss_line(l, mem, sy, sorted);
 
             loaded = sy;
             if (!mdss_unpack_bytes(l, line, src, sw)) {
@@ -848,6 +904,8 @@ static uint64_t mdss_read(void *opaque, hwaddr addr, unsigned size)
     }
     case MDP_INTF1 + INTF_STATUS:
         return mdss_scanning(s);
+    case LUT_DMA_STATUS:
+        return LUT_DMA_STATUS_DONE;
     }
     if (addr == s->chip->vbif_base + VBIF_XIN_HALT_CTRL1) {
         /* Lines are fetched all at once, so every port is always idle */

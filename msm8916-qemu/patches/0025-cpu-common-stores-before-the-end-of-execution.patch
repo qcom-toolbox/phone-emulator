@@ -1,0 +1,19 @@
+cpu-common: what a CPU stored is visible once it no longer runs
+
+Others wait until cpu->running is false, and then rely on the CPU not using an
+old translation any more. On hosts that reorder stores, such as Arm, they could
+see that before the last stores of the guest. Pairs with the load-acquire in
+wait_for_others().
+
+--- a/cpu-common.c
++++ b/cpu-common.c
+@@ -309,7 +309,8 @@
+ /* Mark cpu as not executing, and release pending exclusive ops.  */
+ void cpu_exec_end(CPUState *cpu)
+ {
+-    qatomic_set(&cpu->running, false);
++    /* After all that the guest has stored */
++    qatomic_store_release(&cpu->running, false);
+ 
+     /* Write cpu->running before reading pending_cpus.  */
+     smp_mb();

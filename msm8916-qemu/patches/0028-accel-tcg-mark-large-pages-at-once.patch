@@ -1,0 +1,24 @@
+accel/tcg: mark large pages at once
+
+Each page that is larger than the target's smallest one is noted in a map, with
+a bit for each MiB. For a page of 1 GiB, as 64-bit Linux uses them for all of
+its memory, that was a loop over 1024 bits each time when an address was looked
+up. While Android starts, this took most of the time of all TLB misses.
+
+--- a/accel/tcg/cputlb.c
++++ b/accel/tcg/cputlb.c
+@@ -1054,9 +1054,12 @@
+         bitmap_fill(map, CPU_TLB_LARGE_UNITS);
+         return;
+     }
+-    for (uint64_t i = 0; i < units; i++) {
+-        set_bit((first + i) % CPU_TLB_LARGE_UNITS, map);
++    first %= CPU_TLB_LARGE_UNITS;
++    if (first + units > CPU_TLB_LARGE_UNITS) {
++        bitmap_set(map, 0, first + units - CPU_TLB_LARGE_UNITS);
++        units = CPU_TLB_LARGE_UNITS - first;
+     }
++    bitmap_set(map, first, units);
+ }
+ 
+ static inline void tlb_set_compare(CPUTLBEntryFull *full, CPUTLBEntry *ent,

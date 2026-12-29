@@ -1,0 +1,80 @@
+hw/intc/arm_gicv3: wake cores that are marked as asleep
+
+Before firmware removes the power of a core, it sets GICR_WAKER.ProcessorSleep
+and disables the CPU interface. The redistributor then has to ask for the core's
+power when an interrupt arrives. Without that the core slept forever, and the
+others waited for it: TrustZone on the SM7225 does so once a core has been idle
+for long enough. Power is not removed here, so the core just goes on after its
+WFI, as a real one does if the interrupt arrives in the last moment.
+
+--- a/hw/intc/arm_gicv3_cpuif.c
++++ b/hw/intc/arm_gicv3_cpuif.c
+@@ -1051,6 +1051,25 @@
+     return false;
+ }
+ 
++/*
++ * A core that is marked as asleep gets no interrupts, and may have disabled its
++ * CPU interface. Those that wait at its redistributor ask its power controller
++ * to wake it up instead (WakeRequest).
++ */
++static void gicv3_update_wake_request(GICv3CPUState *cs)
++{
++    ARMCPU *cpu = ARM_CPU(cs->cpu);
++    bool wake = (cs->gicr_waker & GICR_WAKER_ProcessorSleep) &&
++                cs->hppi.prio != 0xff;
++
++    if (qatomic_read(&cpu->wake_request) != wake) {
++        qatomic_set(&cpu->wake_request, wake);
++        if (wake) {
++            qemu_cpu_kick(cs->cpu);
++        }
++    }
++}
++
+ void gicv3_cpuif_update(GICv3CPUState *cs)
+ {
+     /* Tell the CPU about its highest priority pending interrupt */
+@@ -1107,6 +1126,7 @@
+     qemu_set_irq(cs->parent_fiq, fiqlevel);
+     qemu_set_irq(cs->parent_irq, irqlevel);
+     qemu_set_irq(cs->parent_nmi, nmilevel);
++    gicv3_update_wake_request(cs);
+ }
+ 
+ static uint64_t icc_pmr_read(CPUARMState *env, const ARMCPRegInfo *ri)
+--- a/hw/intc/arm_gicv3_redist.c
++++ b/hw/intc/arm_gicv3_redist.c
+@@ -530,6 +530,7 @@
+             value |= GICR_WAKER_ChildrenAsleep;
+         }
+         cs->gicr_waker = value;
++        gicv3_cpuif_update(cs);
+         return MEMTX_OK;
+     case GICR_PROPBASER:
+         cs->gicr_propbaser = deposit64(cs->gicr_propbaser, 0, 32, value);
+--- a/target/arm/cpu.c
++++ b/target/arm/cpu.c
+@@ -162,6 +162,11 @@
+         return true;
+     }
+ 
++    /* The interrupt controller wants a core that was switched off back */
++    if (qatomic_read(&cpu->wake_request)) {
++        return true;
++    }
++
+     /*
+      * Otherwise pretty much any IRQ would wake us up
+      */
+--- a/target/arm/cpu.h
++++ b/target/arm/cpu.h
+@@ -1017,6 +1017,8 @@
+ 
+     /* Current power state, access guarded by BQL */
+     ARMPSCIState power_state;
++    /* The GICv3's WakeRequest, which ends a WFI like an interrupt */
++    bool wake_request;
+ 
+     /* CPU has virtualization extension */
+     bool has_el2;

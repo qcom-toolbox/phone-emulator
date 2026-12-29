@@ -1,6 +1,6 @@
 # Fairphone 4: state, plan and limits
 
-The goal is the same as for the Redmi 2: the phone's own software, unmodified, on a model of its hardware. **It is far from reached.** So far the phone's own firmware runs unmodified from XBL to ABL, the bootloader: the always-on processor's program, TrustZone, the hypervisor and UEFI all run, and ABL's Fastboot answers on USB and says that the phone is locked. ABL also starts the phone's own Recovery, whose menu can be used with the keys. Unmodified mainline Linux starts and uses the storage. The phone's own Android 15 starts as far as it can without a graphics processor: its services run and ADB gives a shell, but it shows no screen.
+The goal is the same as for the Redmi 2: the phone's own software, unmodified, on a model of its hardware. **Its own screen is reached:** Android 15 draws its setup assistant. The phone's own firmware runs unmodified from XBL to ABL, the bootloader: the always-on processor's program, TrustZone, the hypervisor and UEFI all run, and ABL's Fastboot answers on USB and says that the phone is locked. ABL also starts the phone's own Recovery, whose menu can be used with the keys. Unmodified mainline Linux starts and uses the storage. The phone's own Android 15 starts completely ("boot completed"), with its own graphics driver on a model of the Adreno 619. A start takes about 10 minutes on an Apple M4.
 
 [C] means confirmed in the source named, [J] my judgement, [?] not known.
 
@@ -16,12 +16,13 @@ The goal is the same as for the Redmi 2: the phone's own software, unmodified, o
 
 `tests/fp4_android.py` starts Android itself. A factory system only offers ADB once its owner has allowed it on the screen, which needs the graphics processor. So the test makes the two settings in another way, one that the makers provide for: the `frp` partition is Fairphone's own that allows unlocking, `fastboot flashing unlock` is confirmed with the keys on the phone's own question, and `fastboot boot` starts the phone's own boot image once with Android's debugging files added (`fp4_debug_boot.py`), without writing it. In there ADB is root, and stores the settings and the computer's key. From then on the phone starts from its own partitions alone, and ADB gives the shell of an ordinary user. The test checks that the boot chain, the Recovery and the system are still the original ones, byte for byte.
 
-What this does not show: the phone is unlocked then ("boot state: orange"). Locked, the same Android starts ("green"), but its ADB stays closed until somebody can use the screen. The first start compiles for about 6 minutes; later ones take about 4 minutes until ADB answers. The audio, compute and modem processors are loaded, never answer, and are turned off again. The system's own user interface keeps failing without the graphics processor, so "boot completed" is not reached.
+What this does not show: the phone is unlocked then ("boot state: orange"). Locked, the same Android starts ("green"), but its ADB stays closed until somebody can use the screen. The first start compiles for about 6 minutes more than later ones. The audio, compute and modem processors are loaded, never answer, and are turned off again.
 
 | Part | State |
 |---|---|
 | Processors | 6 Cortex-A55 and 2 Cortex-A76 that say that they are Cortex-A77. The phone has Kryo 570 [C: sm7225.dtsi]; QEMU has no model of it |
-| Interrupts, timers | GICv3, per-core timers, memory-mapped timers |
+| Interrupts, timers | GICv3, per-core timers, memory-mapped timers. A core that TrustZone puts to sleep is woken by its interrupts, as by the real interrupt controller |
+| The phone's clock | Can run slower than the real one: `-machine clock-divisor=4`, and later `qom-set /machine clock-divisor 1` in the monitor. Android's watchdog ends the system if a part of it does not answer for a minute, which happens here on a start at full clock |
 | Debug UART | Qualcomm's GENI engine, without DMA |
 | Storage | QEMU's UFS controller with Qualcomm's registers and the PHY (`qcom_ufs.c`), several units, and the replay-protected memory (RPMB, `rpmb.c`) with its key, counter and signatures. It encrypts and decrypts with the keys that TrustZone puts into the engine (AES-256-XTS). In which order the bytes of a key count is a guess: only a real phone's storage could show that, and none was compared. QEMU cannot save its state, so there are no savepoints |
 | Clocks | The main clock controller (`sm6350_gcc.c`): gates, sources, PLLs and power domains report what software set. Those of the display, camera, video and GPU report the same (`sm7225_other.c`) |
@@ -31,7 +32,7 @@ What this does not show: the phone is unlocked then ("boot state: orange"). Lock
 | Memory controller | `sm7225_other.c` answers XBL's training as perfect memory would: any setting works. The memory itself needs no training |
 | Memory protection, Pimem | The registers are accepted. Nothing is protected or encrypted, so TrustZone's memory is open to the rest of the chip |
 | Fuses | "Programs must be signed", the hash of Fairphone's public certificate, and the numbers of maker and model, all as in the phone's programs. Further ones say that the phone left the factory. Software can blow fuses, but they are not kept when QEMU ends; the one that says that the RPMB has a key follows from whether it has one. Speed measurements of the processors are made up. The rest reads as zero, also the serial number |
-| Power chips | The bus with its interrupts (`qcom_pmic_arb.c`), the identity of the four chips, a charged battery that never charges, whether a USB cable is plugged in, the power key and the two volume keys, and a clock that starts at 0; most other registers only store values |
+| Power chips | The bus with its interrupts (`qcom_pmic_arb.c`), the identity of the four chips, a battery at 57% that never charges, with the voltages that its gauge remembers, whether a USB cable is plugged in, the power key and the two volume keys, and a clock that starts at 0; most other registers only store values |
 | Pins | `sm6350_tlmm.c`: outputs, pull resistors and interrupts. The wake-up controller (`qcom_pdc.c`) passes interrupts on; nothing really sleeps |
 | IOMMU | The Redmi 2's model, extended to 64-bit tables and more streams; also with a hypervisor's second stage. The storage, USB, the display and I2C are behind it |
 | USB | Device mode of the DWC3 at high speed (`qcom_dwc3_udc.c`), exported over USB/IP as on the Redmi 2. No SuperSpeed, no host mode. Its version and the sizes of its buffers are guesses |
@@ -42,7 +43,8 @@ What this does not show: the phone is unlocked then ("boot state: orange"). Lock
 | Camera | The units report that their reset is done, which Linux waits for, and no more |
 | Messages between processors | The interrupts (`qcom_ipcc.c`). Modem, audio and other processors do not run, so nobody answers |
 | Network accelerator (IPA) | TrustZone can load its program, which does not run. Its driver gives up |
-| GPU, sensors | Addresses only; they read as zero |
+| GPU | A model of the Adreno 619 in software (`msm_a6xx*.c`): the command processor in a thread of its own, the GPU's control processor as far as the driver talks to it (`msm_a6xx_gmu.c`), the driver's compiled shaders, textures, triangles, blending and the internal memory. No compression (UBWC): such pictures are stored plainly, and the display reads them that way. No sorting into sections before drawing, and one sample for each pixel |
+| Sensors | Addresses only; they read as zero |
 
 Addresses and interrupts are from Linux's device trees [C: sm6350.dtsi, sm7225-fairphone-fp4.dts], registers from its drivers.
 
@@ -93,15 +95,15 @@ Each step ends with something to test. A step can fail, and then the later ones 
 | 4 | TrustZone, hypervisor, always-on processor | **Done:** UEFI runs on top of them and starts ABL |
 | 5 | USB device mode of DWC3 | **Done:** the original Fastboot answers and says that it is locked |
 | 6 | IOMMU, display, touch, buttons | **Done:** the Recovery shows its screen and obeys the keys |
-| 7 | Android without the GPU | **Reached, not reliable yet:** ADB shell on the unmodified system, on an unlocked phone. Some starts get stuck |
-| 8 | Adreno 619 | The system's own screen |
+| 7 | Android without the GPU | **Done:** ADB shell on the unmodified system, on an unlocked phone |
+| 8 | Adreno 619 | **Reached:** the setup assistant is on the screen, without a graphics error in the log. Seen in three of the last four starts; the Mac slept during the other one, before its clock was corrected. A finger on the screen, the power key and switching off work in the app's window (`gui/fp4_app.pyw`). Videos in it are plain green |
 
 How the phone gets locked: nothing is set by hand. As a new phone in the factory, TrustZone finds that the RPMB has no key, derives one from the key in the chip, programs it and blows a fuse that says so. ABL then finds no saved state there and saves the default, which is "locked". This happens at each start, unless the RPMB is kept in a file: `-drive if=none,id=rpmb,format=raw,file=<image> -global qcom-ufs.rpmb=rpmb`, with an image of 4 MiB + 4 KiB of zeroes at first.
 
 What is missing there: XBL still prints "Secure Boot: Off", perhaps because the boot ROM substitute says so. The disks of the tests for Fastboot and the Recovery have no Android to start. When ABL then gives up in the locked state, it waits for half a minute and ends, probably to switch the phone off, which is not modelled; so Fastboot needs the volume-down key, as on the real phone. Restarting and switching off are not modelled either, so these entries of the Recovery's menu end in a phone that stands still.
 
-Open: not every start of Android succeeds. With an earlier state of the model, its first process crashed in 2 of the first 5 starts, after about 35 seconds. With the present one, a start from the prepared disks did not reach ADB in 13 minutes, with all processors busy, although the start before it from the same disks had taken 231 seconds. I have not found the cause of either, nor whether it is the same. So `tests/fp4_android.py` has not passed completely yet: in its only full run everything passed but the check that ADB refuses a computer without the key, which has been rewritten and not run since.
+Causes found for starts of Android that did not succeed, all of them in the model: address translations and flushes between cores (patches 0023 to 0025), a watchdog that took the slow system for stuck (the slower clock), a battery gauge that said 0%, so that Android switched itself off, cores that TrustZone had put to sleep and that nobody woke, and on a Mac a clock that went on while the computer slept. For some minutes after "boot completed" Android is still busy; at full clock it then ends slow programs and starts them again without end, so the app keeps the clock slow until the phone is calm. How reliable starts are now has to be shown by more of them. `tests/fp4_android.py` has not passed completely yet: in its only full run everything passed but the check that ADB refuses a computer without the key, which has been rewritten and not run since.
 
-I found no project that runs this chip's firmware in an emulator. Step 8 is the largest: the Redmi 2's GPU model cannot be used for it. The modem, cameras, fingerprint reader and DSPs are not planned.
+I found no project that runs this chip's firmware in an emulator. Step 8 is the largest: the Redmi 2's GPU model could not be used for it. The modem, cameras, fingerprint reader and DSPs are not planned.
 
-Speed is a second risk. The Redmi 2 already runs far slower than a real one here, and this phone's software is several times heavier [J]. Hardware virtualization cannot help, as a PC is not an Arm computer.
+Speed is a second risk. The Redmi 2 already runs far slower than a real one here, and this phone's software is several times heavier [J]. Hardware virtualization cannot help on a PC, which is not an Arm computer. On an Apple computer it could run Android's own code, but offers no TrustZone (EL3), which this phone's software needs all the time.

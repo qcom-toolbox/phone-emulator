@@ -23,6 +23,7 @@
 
 #include "qemu/osdep.h"
 #include "qapi/error.h"
+#include "qapi/visitor.h"
 #include "qemu/error-report.h"
 #include "qemu/units.h"
 #include "hw/arm/boot.h"
@@ -37,6 +38,7 @@
 #include "hw/core/sysbus.h"
 #include "hw/cpu/cluster.h"
 #include "hw/display/msm_dsi_panel.h"
+#include "hw/display/msm_a6xx.h"
 #include "hw/display/msm_mdss.h"
 #include "hw/gpio/sm6350_tlmm.h"
 #include "hw/i2c/qcom_geni_i2c.h"
@@ -59,6 +61,7 @@
 #include "elf.h"
 #include "qobject/qlist.h"
 #include "system/address-spaces.h"
+#include "system/cpu-timers.h"
 #include "system/qtest.h"
 #include "system/system.h"
 #include "target/arm/arm-powerctl.h"
@@ -119,6 +122,13 @@
 #define FP4_GPU_SMMU_BASE   0x03d40000
 #define FP4_GPU_SMMU_BANKS_AT 0x8000
 #define FP4_GPU_SMMU_BANKS  8
+#define FP4_GPU_BASE        0x03d00000
+#define FP4_GPU_GMU_BASE    0x03d6a000
+#define FP4_GPU_SPI         300
+#define FP4_GPU_HFI_SPI     304
+#define FP4_GPU_GMU_SPI     305
+#define FP4_GPU_STREAM      0
+#define FP4_GPU_GMU_STREAM  5
 #define FP4_RPMH_BASE       0x18200000
 #define FP4_RPMH_SPI        3
 #define FP4_DISPLAY_RPMH_BASE 0x0af20000
@@ -292,6 +302,16 @@ static const ARMCPRegInfo fp4_error_regs[] = {
     FP4_ERROR_REG("ERXMISC1_EL1", 5, 1),
 };
 
+/*
+ * How a Cortex-A55 works inside. TrustZone writes the last one if an interrupt
+ * comes just before it removes the power of a core.
+ */
+static const ARMCPRegInfo fp4_little_regs[] = {
+    FP4_CORE_REG("CPUACTLR_EL1", 0, 1, 0, 1),
+    FP4_CORE_REG("CPUECTLR_EL1", 0, 1, 4, 1),
+    FP4_CORE_REG("CPUPWRCTLR_EL1", 0, 2, 7, 1),
+};
+
 /* How a Cortex-A77 works inside, as in QEMU's similar Neoverse N1 */
 static const ARMCPRegInfo fp4_big_regs[] = {
     FP4_CORE_REG("CPUACTLR_EL1", 0, 1, 0, 1),
@@ -374,6 +394,8 @@ static void fp4_create_cpus(MachineState *machine, DeviceState **cpus)
         define_arm_cp_regs(ARM_CPU(cpus[i]), fp4_error_regs);
         if (big) {
             define_arm_cp_regs(ARM_CPU(cpus[i]), fp4_big_regs);
+        } else {
+            define_arm_cp_regs(ARM_CPU(cpus[i]), fp4_little_regs);
         }
     }
     for (int i = 0; i < ARRAY_SIZE(clusters); i++) {
@@ -550,6 +572,39 @@ static void fp4_create_display(MachineState *machine, DeviceState *gic,
                        qdev_get_gpio_in(gic, FP4_DISPLAY_SPI));
 }
 
+/* The graphics processor has an SMMU of its own */
+static void fp4_create_gpu(MachineState *machine, DeviceState *gic)
+{
+    DeviceState *smmu = qdev_new(TYPE_MSM_SMMU);
+    DeviceState *dev = qdev_new(TYPE_MSM_A6XX);
+    SysBusDevice *sbd = SYS_BUS_DEVICE(dev);
+    MemoryRegion *stream, *gmu_stream;
+
+    object_property_add_child(OBJECT(machine), "gpu-smmu", OBJECT(smmu));
+    qdev_prop_set_bit(smmu, "aarch64", true);
+    qdev_prop_set_uint32(smmu, "bank-offset", FP4_GPU_SMMU_BANKS_AT);
+    qdev_prop_set_uint32(smmu, "num-banks", FP4_GPU_SMMU_BANKS);
+    stream = msm_smmu_add_stream(MSM_SMMU(smmu), "fp4.gpu-dma",
+                                 FP4_GPU_STREAM);
+    gmu_stream = msm_smmu_add_stream(MSM_SMMU(smmu), "fp4.gmu-dma",
+                                     FP4_GPU_GMU_STREAM);
+    sysbus_realize_and_unref(SYS_BUS_DEVICE(smmu), &error_fatal);
+    sysbus_mmio_map(SYS_BUS_DEVICE(smmu), 0, FP4_GPU_SMMU_BASE);
+
+    object_property_add_child(OBJECT(machine), "gpu", OBJECT(dev));
+    object_property_set_link(OBJECT(dev), "dma-mr", OBJECT(stream),
+                             &error_abort);
+    object_property_set_link(OBJECT(dev), "gmu-dma-mr", OBJECT(gmu_stream),
+                             &error_abort);
+    qdev_prop_set_uint32(dev, "smmu-base", FP4_GPU_SMMU_BASE);
+    sysbus_realize_and_unref(sbd, &error_fatal);
+    sysbus_mmio_map(sbd, 0, FP4_GPU_BASE);
+    sysbus_mmio_map(sbd, 1, FP4_GPU_GMU_BASE);
+    sysbus_connect_irq(sbd, 0, qdev_get_gpio_in(gic, FP4_GPU_SPI));
+    sysbus_connect_irq(sbd, 1, qdev_get_gpio_in(gic, FP4_GPU_HFI_SPI));
+    sysbus_connect_irq(sbd, 2, qdev_get_gpio_in(gic, FP4_GPU_GMU_SPI));
+}
+
 static I2CBus *fp4_touch_bus(MachineState *machine)
 {
     Object *obj = object_resolve_path_component(OBJECT(machine), "i2c8");
@@ -598,14 +653,7 @@ static DeviceState *fp4_create_dma_devices(MachineState *machine,
     fp4_create_i2c(machine, gic, qup0_stream, qup1_stream);
     fp4_create_display(machine, gic, display_stream);
 
-    /* Nothing is behind that of the graphics processor yet */
-    smmu = qdev_new(TYPE_MSM_SMMU);
-    object_property_add_child(OBJECT(machine), "gpu-smmu", OBJECT(smmu));
-    qdev_prop_set_bit(smmu, "aarch64", true);
-    qdev_prop_set_uint32(smmu, "bank-offset", FP4_GPU_SMMU_BANKS_AT);
-    qdev_prop_set_uint32(smmu, "num-banks", FP4_GPU_SMMU_BANKS);
-    sysbus_realize_and_unref(SYS_BUS_DEVICE(smmu), &error_fatal);
-    sysbus_mmio_map(SYS_BUS_DEVICE(smmu), 0, FP4_GPU_SMMU_BASE);
+    fp4_create_gpu(machine, gic);
 
     object_property_add_child(OBJECT(machine), "ufs", OBJECT(dev));
     object_property_set_link(OBJECT(dev), "dma", OBJECT(stream),
@@ -831,8 +879,39 @@ static void fp4_init(MachineState *machine)
     }
 }
 
+static void fp4_get_clock_divisor(Object *obj, Visitor *v, const char *name,
+                                  void *opaque, Error **errp)
+{
+    uint32_t divisor = cpu_clock_divisor;
+
+    visit_type_uint32(v, name, &divisor, errp);
+}
+
+static void fp4_set_clock_divisor(Object *obj, Visitor *v, const char *name,
+                                  void *opaque, Error **errp)
+{
+    uint32_t divisor;
+
+    if (!visit_type_uint32(v, name, &divisor, errp)) {
+        return;
+    }
+    if (divisor < 1 || divisor > 100) {
+        error_setg(errp, "'%s' must be between 1 and 100", name);
+        return;
+    }
+    cpu_clock_set_divisor(divisor);
+}
+
 static void fp4_machine_init(MachineClass *mc)
 {
+    ObjectClass *oc = OBJECT_CLASS(mc);
+
+    object_class_property_add(oc, "clock-divisor", "uint32", NULL,
+                              fp4_get_clock_divisor, fp4_set_clock_divisor,
+                              NULL, NULL);
+    object_class_property_set_description(oc, "clock-divisor",
+        "The phone's clock runs at this fraction of the real speed; can be "
+        "changed while it runs");
     mc->desc = "Fairphone 4 (Snapdragon 750G, incomplete)";
     mc->init = fp4_init;
     mc->min_cpus = 1;

@@ -36,6 +36,7 @@ typedef struct OtherRule {
     uint32_t when;
     uint32_t unless;
     bool random;
+    bool pll;
 } OtherRule;
 
 #define CPR_STEP            40u
@@ -241,6 +242,8 @@ static const uint8_t maker_hash[] = {
  */
 #define CLOCK_PLL_ON        BIT(2)      /* Out of reset */
 #define CLOCK_PLL_LOCKED    (BIT(31) | BIT(30))
+#define CLOCK_PLL_UPDATE    BIT(22)     /* Take over another rate */
+#define CLOCK_PLL_UPDATED   BIT(29)
 #define CLOCK_UPDATE        1u
 #define CLOCK_ENABLE        BIT(0)
 #define CLOCK_OFF           BIT(31)
@@ -478,6 +481,9 @@ static uint32_t other_word(Sm7225OtherState *s, uint32_t addr)
             qemu_guest_getrandom_nofail(&val, sizeof(val));
         } else if ((val & rule->when) == rule->when) {
             val = (val & rule->and) | rule->or;
+        }
+        if (rule->pll && (val & CLOCK_PLL_UPDATE)) {
+            val |= CLOCK_PLL_UPDATED;
         }
     }
     return val | GPOINTER_TO_UINT(g_hash_table_lookup(s->fuses,
@@ -799,7 +805,7 @@ static void other_add_clocks(Sm7225OtherState *s, int n)
     for (int i = 0; i < c->num_plls; i++) {
         other_add_rule(s, &(OtherRule) { c->base + c->plls[i],
                                          CLOCK_PLL_LOCKED, UINT32_MAX,
-                                         .when = CLOCK_PLL_ON });
+                                         .when = CLOCK_PLL_ON, .pll = true });
     }
     for (int i = 0; i < c->num_domains; i++) {
         other_add_rule(s, &(OtherRule) { c->base + c->domains[i], DOMAIN_ON,

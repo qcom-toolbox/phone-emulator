@@ -1,0 +1,48 @@
+osdep: change the protection of generated code only when needed
+
+On a Mac each thread either writes or executes generated code. cpu_tb_exec()
+asks for the latter each time, and mostly has it already. The call of the
+system for it is slow: it took a tenth of the emulator's time. Remember the
+state for each thread.
+
+--- a/include/qemu/osdep.h
++++ b/include/qemu/osdep.h
+@@ -862,14 +862,23 @@
+  * for the current thread.
+  */
+ #ifdef __APPLE__
++/* 0: not known, as in a new thread; 1: may write; 2: may execute */
++extern __thread int qemu_thread_jit_state;
++
+ static inline void qemu_thread_jit_execute(void)
+ {
+-    pthread_jit_write_protect_np(true);
++    if (qemu_thread_jit_state != 2) {
++        pthread_jit_write_protect_np(true);
++        qemu_thread_jit_state = 2;
++    }
+ }
+ 
+ static inline void qemu_thread_jit_write(void)
+ {
+-    pthread_jit_write_protect_np(false);
++    if (qemu_thread_jit_state != 1) {
++        pthread_jit_write_protect_np(false);
++        qemu_thread_jit_state = 1;
++    }
+ }
+ #else
+ static inline void qemu_thread_jit_write(void) {}
+--- a/util/osdep.c
++++ b/util/osdep.c
+@@ -31,6 +31,10 @@
+ #include "qemu/hw-version.h"
+ #include "monitor/monitor.h"
+ 
++#ifdef __APPLE__
++__thread int qemu_thread_jit_state;
++#endif
++
+ int socket_set_cork(int fd, int v)
+ {
+ #if defined(SOL_TCP) && defined(TCP_CORK)

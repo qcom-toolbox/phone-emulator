@@ -130,12 +130,17 @@ void sync_handler(void)
     puts_("\r\nRESULT: FAIL\r\n");
 }
 
+/* Big and little cores have to see each other's invalidations too */
+#define TP_READERS (NUM_CPUS - 1)
+#include "tlbtest.h"
+
 void secondary_main(uint64_t core)
 {
     core_mpidr[core] = mrs(mpidr_el1);
     core_midr[core] = mrs(midr_el1);
     asm volatile("dmb sy");
     __atomic_fetch_add(&cores_up, 1, __ATOMIC_SEQ_CST);
+    tp_reader(core);
 }
 
 static uint64_t smc(uint64_t fn, uint64_t a, uint64_t b, uint64_t c)
@@ -378,6 +383,15 @@ void main(void)
     R(QTIMER + 0x28) = 19200;
     R(QTIMER + 0x2c) = 1;
     check("qtimer: frame 1 on SPI 9", wait_irq(QTIMER_IRQ, before));
+    /* Linux reads these before the whole chip sleeps */
+    ok = R(QTIMER + 0x3c) == 0;
+    R(QTIMER + 0x30) = 1;
+    R(QTIMER + 0x34) = 0;
+    R(QTIMER + 0x3c) = 3;
+    check("qtimer: virtual timer", ok && R(QTIMER + 0x3c) == 7 &&
+          R(QTIMER + 0x30) == 1);
+    R(QTIMER + 0x3c) = 0;
+    ok = 1;
 
     for (uint64_t i = 1; i < NUM_CPUS; i++) {
         ok &= smc(0xc4000003, i << 8, (uintptr_t)_start, 0) == 0;
@@ -393,6 +407,7 @@ void main(void)
         ok &= core_midr[i] == core_midr[i < 6 ? 0 : 7];
     }
     check("smp: 6 small and 2 big cores", ok && core_midr[0] != core_midr[7]);
+    tlb_test();
 
     R(0x14680000) = 0x12345678;
     check("imem: is memory", R(0x14680000) == 0x12345678);

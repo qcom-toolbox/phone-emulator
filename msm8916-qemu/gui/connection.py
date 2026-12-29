@@ -1,11 +1,13 @@
 """Adb and fastboot of this computer, and the window about them."""
 import os, shutil, subprocess, sys, tempfile, tkinter as tk
 
-WINDOWS = sys.platform == "win32"
+WINDOWS, MAC = sys.platform == "win32", sys.platform == "darwin"
 QUIET = {"creationflags": subprocess.CREATE_NO_WINDOW} if WINDOWS else {}
 MISSING = ("Adb and fastboot are not installed on this computer. Install them "
            "with your package manager (android-tools; on Debian and Ubuntu adb "
-           "and fastboot)." if not WINDOWS else
+           "and fastboot)." if not (WINDOWS or MAC) else
+           "Adb and fastboot are not installed on this computer. In a "
+           "terminal: brew install --cask android-platform-tools" if MAC else
            "Adb and fastboot are not installed on this computer. In a command "
            "window: winget install Google.PlatformTools")
 TERMINALS = ("xdg-terminal-exec", "konsole -e", "gnome-terminal --",
@@ -107,6 +109,14 @@ class Tools:
                     f'fastboot() {{ command fastboot -s {network} "$@"; }}\n'
                     "echo 'adb and fastboot reach the emulated Redmi 2 here. "
                     "Try: adb shell'\n")
+        if MAC:                     # Terminal opens files of this kind
+            start = f.name[:-3] + ".command"
+            with open(start, "w") as c:
+                c.write(f"#!/bin/bash\nrm -f '{start}'\n"
+                        f"exec bash --rcfile '{f.name}' -i\n")
+            os.chmod(start, 0o700)
+            subprocess.Popen(["open", "-a", "Terminal", start])
+            return
         for t in TERMINALS:
             t = t.split()
             if shutil.which(t[0]):
@@ -186,7 +196,7 @@ class Connection:
     def command(self, text):
         row = self.place(tk.Frame(self.win, bg=self.BACK), pady=2)
         entry = tk.Entry(row, width=52, relief="flat", font=(
-            "Consolas" if WINDOWS else "Monospace", 10), fg=self.FRONT,
+            "Consolas" if WINDOWS else "Menlo" if MAC else "Monospace", 10), fg=self.FRONT,
             readonlybackground="#121315")
         entry.insert(0, text)
         entry.config(state="readonly")

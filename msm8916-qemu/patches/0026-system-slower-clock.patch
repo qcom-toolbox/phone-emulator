@@ -1,0 +1,138 @@
+system: a clock that runs slower than the host's
+
+The guest's timeouts assume CPUs as fast as the real ones. The first start of
+Android keeps emulated ones busy for so long that its watchdog restarts the
+system, again and again. Let the VM's clock run at a fraction of the speed of
+the host's; it can be changed at any time, and never jumps.
+
+--- a/include/system/cpu-timers-internal.h
++++ b/include/system/cpu-timers-internal.h
+@@ -51,9 +51,12 @@
+ 
+     int64_t vm_clock_warp_start;
+     int64_t cpu_clock_offset;
+-    /* Time to lose by running slower, and since when (host time) */
++    /* Time to lose by running slower, and since when (clock_host()) */
+     int64_t cpu_clock_debt;
+     int64_t cpu_clock_debt_since;
++    /* When the divisor was set: the host's time, and what clock_host() was */
++    int64_t cpu_clock_divided_since;
++    int64_t cpu_clock_divided_base;
+ 
+     /* Only written by TCG thread */
+     int64_t qemu_icount;
+--- a/include/system/cpu-timers.h
++++ b/include/system/cpu-timers.h
+@@ -44,6 +44,15 @@
+ /* Let the VM's clock run slower until it is @ns behind; needs the BQL */
+ void cpu_clock_repay(int64_t ns);
+ 
++/*
++ * Let the VM's clock run at 1/@divisor of the speed of the host's, so that a
++ * guest whose CPUs are emulated slowly does not run into its own timeouts.
++ * Needs the BQL.
++ */
++void cpu_clock_set_divisor(uint32_t divisor);
++/* What cpu_clock_set_divisor() has set, for those who wait in host time */
++extern uint32_t cpu_clock_divisor;
++
+ void qemu_timer_notify_cb(void *opaque, QEMUClockType type);
+ 
+ /* get/set VIRTUAL clock and VM elapsed ticks via the cpus accel interface */
+--- a/system/cpu-timers.c
++++ b/system/cpu-timers.c
+@@ -71,6 +71,31 @@
+     return ticks;
+ }
+ 
++/* The host's clock, divided by cpu_clock_divisor since that was set */
++static int64_t clock_host(void)
++{
++    return timers_state.cpu_clock_divided_base +
++           (get_clock() - timers_state.cpu_clock_divided_since) /
++           qatomic_read(&cpu_clock_divisor);
++}
++
++void cpu_clock_set_divisor(uint32_t divisor)
++{
++    int64_t now;
++
++    assert(divisor);
++    seqlock_write_lock(&timers_state.vm_clock_seqlock,
++                       &timers_state.vm_clock_lock);
++    now = clock_host();
++    timers_state.cpu_clock_divided_since = get_clock();
++    timers_state.cpu_clock_divided_base = now;
++    qatomic_set(&cpu_clock_divisor, divisor);
++    seqlock_write_unlock(&timers_state.vm_clock_seqlock,
++                         &timers_state.vm_clock_lock);
++    /* Those who wait for a timer wait for too long or too short a time */
++    qemu_clock_notify(QEMU_CLOCK_VIRTUAL);
++}
++
+ /* The VM's clock runs slower by this fraction while it has a debt */
+ #define CLOCK_REPAY_SHIFT 4
+ 
+@@ -86,7 +111,7 @@
+ 
+     time = timers_state.cpu_clock_offset;
+     if (timers_state.cpu_ticks_enabled) {
+-        int64_t host = get_clock();
++        int64_t host = clock_host();
+ 
+         time += host;
+         if (unlikely(timers_state.cpu_clock_debt)) {
+@@ -124,7 +149,7 @@
+                        &timers_state.vm_clock_lock);
+     if (!timers_state.cpu_ticks_enabled) {
+         timers_state.cpu_ticks_offset -= cpu_get_host_ticks();
+-        timers_state.cpu_clock_debt_since = get_clock();
++        timers_state.cpu_clock_debt_since = clock_host();
+         timers_state.cpu_clock_offset -= timers_state.cpu_clock_debt_since;
+         timers_state.cpu_ticks_enabled = 1;
+     }
+@@ -145,7 +170,7 @@
+         timers_state.cpu_ticks_offset += cpu_get_host_ticks();
+         timers_state.cpu_clock_offset = cpu_get_clock_locked();
+         if (timers_state.cpu_clock_debt) {
+-            timers_state.cpu_clock_debt -= cpu_clock_repaid(get_clock());
++            timers_state.cpu_clock_debt -= cpu_clock_repaid(clock_host());
+         }
+         timers_state.cpu_ticks_enabled = 0;
+     }
+@@ -167,7 +192,7 @@
+     seqlock_write_lock(&timers_state.vm_clock_seqlock,
+                        &timers_state.vm_clock_lock);
+     if (timers_state.cpu_ticks_enabled) {
+-        int64_t host = get_clock();
++        int64_t host = clock_host();
+         int64_t repaid = cpu_clock_repaid(host);
+ 
+         timers_state.cpu_clock_offset -= repaid;
+--- a/util/qemu-timer.c
++++ b/util/qemu-timer.c
+@@ -57,6 +57,9 @@
+ } QEMUClock;
+ 
+ QEMUTimerListGroup main_loop_tlg;
++
++/* See cpu_clock_set_divisor() */
++uint32_t cpu_clock_divisor = 1;
+ static QEMUClock qemu_clocks[QEMU_CLOCK_MAX];
+ 
+ /* A QEMUTimerList is a list of timers attached to a clock. More
+@@ -242,6 +245,14 @@
+         return 0;
+     }
+ 
++    /* The caller waits in the time of the host */
++    if (timer_list->clock->type == QEMU_CLOCK_VIRTUAL ||
++        timer_list->clock->type == QEMU_CLOCK_VIRTUAL_RT) {
++        uint32_t divisor = qatomic_read(&cpu_clock_divisor);
++
++        delta = delta > INT64_MAX / divisor ? INT64_MAX : delta * divisor;
++    }
++
+     return delta;
+ }
+ 

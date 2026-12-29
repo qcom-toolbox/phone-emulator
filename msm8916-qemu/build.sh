@@ -84,6 +84,7 @@ config FAIRPHONE4
     select QCOM_BAM
     select QCOM_DWC3_UDC
     select HX83112A
+    select MSM_A6XX
     select MSM_MDSS
     select QCOM_GENI_I2C
     select QCOM_GENI_UART
@@ -110,6 +111,8 @@ device hw/char MSM_UARTDM "'msm_uartdm.c'"
 device hw/char QCOM_GENI_UART "'qcom_geni_uart.c'"
 device hw/display MSM_MDSS "'msm_mdss.c', 'msm_dsi_panel.c'"
 device hw/display MSM_A3XX "'msm_a3xx.c', 'msm_a3xx_draw.c', 'msm_a3xx_shader.c', 'msm_a3xx_texture.c'"
+device hw/display MSM_A6XX "'msm_a6xx.c', 'msm_a6xx_gmu.c', 'msm_a6xx_draw.c',
+    'msm_a6xx_shader.c', 'msm_a6xx_surface.c', 'msm_a6xx_texture.c'"
 device hw/dma QCOM_BAM "'qcom_bam.c'"
 device hw/i2c MSM_QUP_I2C "'msm_qup_i2c.c'" I2C
 device hw/i2c QCOM_GENI_I2C "'qcom_geni_i2c.c'" I2C
