@@ -1,0 +1,442 @@
+accel/tcg: let a target run code on the real processor
+
+An experiment for the Fairphone 4 on Macs. cpu_exec_loop() first asks the
+target whether the CPU's next code can run there; TCG translates the rest, or
+only the one instruction that the hardware could not do. The hardware can
+change code without TCG noticing: tb_check_phys_page() compares a page with
+what it was before. Nothing changes as long as no target sets cpu_hw_run.
+
+--- a/accel/tcg/cpu-exec.c
++++ b/accel/tcg/cpu-exec.c
+@@ -42,6 +42,7 @@
+ #include "exec/helper-proto-common.h"
+ #include "tcg-accel-ops.h"
+ #include "tb-jmp-cache.h"
++#include "accel/tcg/cpu-hw.h"
+ #include "tb-hash.h"
+ #include "tb-context.h"
+ #include "tb-internal.h"
+@@ -792,6 +793,14 @@
+ 
+     return false;
+ }
++
++CPUHwResult (*cpu_hw_run)(CPUState *cpu);
++void (*cpu_hw_kick)(CPUState *cpu);
++uint64_t (*cpu_hw_counter)(void);
++bool (*cpu_hw_check_code)(CPUState *cpu, int mmu_idx);
++void (*cpu_hw_init)(void);
++void (*cpu_hw_leave)(CPUState *cpu);
++MMUIdxMap cpu_hw_flush[16];
+ 
+ void tcg_kick_vcpu_thread(CPUState *cpu)
+ {
+@@ -805,6 +814,10 @@
+ 
+     /* Ensure cpu_exec will see the exit request after TCG has exited.  */
+     qatomic_store_release(&cpu->neg.icount_decr.u16.high, -1);
++    if (cpu_hw_kick) {
++        smp_mb();
++        cpu_hw_kick(cpu);
++    }
+ }
+ 
+ static inline bool icount_exit_request(CPUState *cpu)
+@@ -998,7 +1011,20 @@
+ 
+         while (!cpu_handle_interrupt(cpu, &last_tb)) {
+             TranslationBlock *tb;
+-            TCGTBCPUState s = cpu->cc->tcg_ops->get_tb_cpu_state(cpu);
++            TCGTBCPUState s;
++            bool one = false, block = false;
++
++            if (cpu_hw_run && cpu->cflags_next_tb == -1) {
++                CPUHwResult r = cpu_hw_run(cpu);
++
++                if (r == CPU_HW_AGAIN) {
++                    last_tb = NULL;
++                    continue;
++                }
++                one = r == CPU_HW_ONE_INSTRUCTION;
++                block = r == CPU_HW_ONE_BLOCK;
++            }
++            s = cpu->cc->tcg_ops->get_tb_cpu_state(cpu);
+             s.cflags = cpu->cflags_next_tb;
+ 
+             /*
+@@ -1018,10 +1044,34 @@
+                 break;
+             }
+ 
++            if (one) {
++                s.cflags = (s.cflags & ~CF_COUNT_MASK) | CF_NO_GOTO_TB |
++                           CF_NO_GOTO_PTR | 1;
++                last_tb = NULL;
++            } else if (block) {
++                s.cflags |= CF_NO_GOTO_TB | CF_NO_GOTO_PTR;
++                last_tb = NULL;
++            }
+             tb = tb_lookup(cpu, s);
++            if (one && tb) {
++                /* The hardware can write code without TCG noticing */
++                void *host;
++
++                get_page_addr_code_hostp(cpu_env(cpu), s.pc, &host);
++                if (!host || ldl_le_p(host) != tb->first_insn) {
++                    tb_phys_invalidate(tb, -1);
++                    tb = NULL;
++                }
++            }
+             if (tb == NULL) {
+                 mmap_lock();
+                 tb = tb_gen_code(cpu, s);
++                if (one) {
++                    void *host;
++
++                    get_page_addr_code_hostp(cpu_env(cpu), s.pc, &host);
++                    tb->first_insn = host ? ldl_le_p(host) : 0;
++                }
+                 mmap_unlock();
+ 
+                 /*
+@@ -1098,6 +1148,9 @@
+     excp = cpu_exec_setjmp(cpu, &sc);
+ 
+     cpu_exec_exit(cpu);
++    if (cpu_hw_leave) {
++        cpu_hw_leave(cpu);
++    }
+     return excp;
+ }
+ 
+--- a/accel/tcg/cputlb.c
++++ b/accel/tcg/cputlb.c
+@@ -43,6 +43,7 @@
+ #include "qemu/atomic.h"
+ #include "qemu/atomic128.h"
+ #include "tb-internal.h"
++#include "accel/tcg/cpu-hw.h"
+ #include "trace.h"
+ #include "tb-hash.h"
+ #include "tlb-bounds.h"
+@@ -373,6 +374,13 @@
+     }
+ }
+ 
++static void cpu_hw_note_flush(CPUState *cpu, MMUIdxMap idxmap)
++{
++    if (cpu_hw_run) {
++        cpu_hw_flush[cpu->cpu_index] |= idxmap;
++    }
++}
++
+ static void tlb_flush_by_mmuidx_async_work(CPUState *cpu, run_on_cpu_data data)
+ {
+     MMUIdxMap asked = data.host_int;
+@@ -413,6 +421,7 @@
+ 
+ void tlb_flush_by_mmuidx(CPUState *cpu, MMUIdxMap idxmap)
+ {
++    cpu_hw_note_flush(cpu, idxmap);
+     assert_cpu_is_self_or_stopped(cpu);
+ 
+     tlb_flush_by_mmuidx_async_work(cpu, RUN_ON_CPU_HOST_INT(idxmap));
+@@ -425,6 +434,7 @@
+ 
+ void tlb_flush_by_mmuidx_all_cpus_synced(CPUState *src_cpu, MMUIdxMap idxmap)
+ {
++    cpu_hw_note_flush(src_cpu, idxmap);
+     const run_on_cpu_func fn = tlb_flush_by_mmuidx_async_work;
+ 
+     flush_all_helper(src_cpu, fn, RUN_ON_CPU_HOST_INT(idxmap));
+@@ -607,6 +617,7 @@
+ void tlb_flush_page_by_mmuidx(CPUState *cpu, vaddr addr, MMUIdxMap idxmap)
+ {
+     assert_cpu_is_self_or_stopped(cpu);
++    cpu_hw_note_flush(cpu, idxmap);
+ 
+     /* This should already be page aligned */
+     addr &= TARGET_PAGE_MASK;
+@@ -693,6 +704,7 @@
+                                          idxmap);
+         return;
+     }
++    cpu_hw_note_flush(src_cpu, idxmap);
+ 
+     /* This should already be page aligned */
+     addr &= TARGET_PAGE_MASK;
+@@ -838,6 +850,7 @@
+                                unsigned bits)
+ {
+     TLBFlushRangeData d;
++    cpu_hw_note_flush(cpu, idxmap);
+ 
+     assert_cpu_is_self_or_stopped(cpu);
+ 
+@@ -878,6 +891,7 @@
+ {
+     TLBFlushRangeData d, *p;
+     CPUState *dst_cpu;
++    cpu_hw_note_flush(src_cpu, idxmap);
+ 
+     /* If no page bits are significant, this devolves to tlb_flush. */
+     if (bits < TARGET_PAGE_BITS) {
+@@ -1140,6 +1154,10 @@
+     if (is_ram) {
+         iotlb = memory_region_get_ram_addr(section->mr) + xlat;
+         assert(!(iotlb & ~TARGET_PAGE_MASK));
++        if (cpu_hw_check_code && (prot & PAGE_EXEC) &&
++            cpu_hw_check_code(cpu, mmu_idx)) {
++            tb_check_phys_page(cpu, iotlb, (void *)addend);
++        }
+         /*
+          * Computing is_clean is expensive; avoid all that unless
+          * the page is actually writable.
+--- a/accel/tcg/tb-maint.c
++++ b/accel/tcg/tb-maint.c
+@@ -18,10 +18,12 @@
+  */
+ 
+ #include "qemu/osdep.h"
++#include "accel/tcg/cpu-hw.h"
+ #include "qemu/interval-tree.h"
+ #include "qemu/qtree.h"
+ #include "exec/cputlb.h"
+ #include "exec/log.h"
++#include "system/memory.h"
+ #include "exec/page-protection.h"
+ #include "exec/mmap-lock.h"
+ #include "exec/tb-flush.h"
+@@ -191,6 +193,8 @@
+     QemuSpin lock;
+     /* list of TBs intersecting this ram page */
+     uintptr_t first_tb;
++    /* For tb_check_phys_page(), under check_lock */
++    void *copy;
+ };
+ 
+ void page_table_config_init(void)
+@@ -1223,5 +1227,44 @@
+         page_collection_unlock(pages);
+     }
+ }
++
++static QemuMutex check_lock;
+ 
++static void __attribute__((constructor)) check_init(void)
++{
++    qemu_mutex_init(&check_lock);
++}
++
++static void check_page(CPUState *cpu, ram_addr_t addr, const void *host)
++{
++    PageDesc *p = page_find_alloc(addr >> TARGET_PAGE_BITS, true);
++
++    qemu_mutex_lock(&check_lock);
++    if (!p->copy) {
++        p->copy = g_malloc(TARGET_PAGE_SIZE);
++    } else if (!memcmp(p->copy, host, TARGET_PAGE_SIZE)) {
++        qemu_mutex_unlock(&check_lock);
++        return;
++    }
++    memcpy(p->copy, host, TARGET_PAGE_SIZE);
++    if (qatomic_read(&p->first_tb)) {
++        tb_invalidate_phys_range(cpu, addr, addr + TARGET_PAGE_SIZE - 1);
++    }
++    qemu_mutex_unlock(&check_lock);
++}
++
++static void check_page_work(CPUState *cpu, run_on_cpu_data data)
++{
++    check_page(cpu, data.target_ptr, qemu_map_ram_ptr(NULL, data.target_ptr));
++}
++
++void tb_check_phys_page(CPUState *cpu, uint64_t addr, const void *host)
++{
++    if (tcg_ctx->gen_tb) {
++        /* The translation holds locks: right after it, before more code runs */
++        async_run_on_cpu(cpu, check_page_work, RUN_ON_CPU_TARGET_PTR(addr));
++    } else {
++        check_page(cpu, addr, host);
++    }
++}
+ #endif /* CONFIG_USER_ONLY */
+--- a/include/exec/translation-block.h
++++ b/include/exec/translation-block.h
+@@ -148,6 +148,8 @@
+     uintptr_t jmp_list_head;
+     uintptr_t jmp_list_next[2];
+     uintptr_t jmp_dest[2];
++    /* Of a block with one instruction, for cpu_hw_run */
++    uint32_t first_insn;
+ };
+ 
+ /* The alignment given to TranslationBlock during allocation. */
+--- a/target/arm/helper.c
++++ b/target/arm/helper.c
+@@ -7,6 +7,7 @@
+  */
+ 
+ #include "qemu/osdep.h"
++#include "accel/tcg/cpu-hw.h"
+ #include "qemu/log.h"
+ #include "qemu/cutils.h"
+ #include "trace.h"
+@@ -485,6 +486,19 @@
+         return CP_ACCESS_TRAP_EL2;
+     }
+     return CP_ACCESS_OK;
++}
++
++/*
++ * For a register that makes only QEMU's translations wrong. Those of real
++ * hardware (cpu_hw_run) are tagged with the security state, VMID and ASID, and
++ * go when the guest executes a TLBI.
++ */
++static void tlb_flush_not_hw(CPUState *cs, MMUIdxMap idxmap)
++{
++    MMUIdxMap hw_flush = cpu_hw_flush[cs->cpu_index];
++
++    tlb_flush_by_mmuidx(cs, idxmap);
++    cpu_hw_flush[cs->cpu_index] = hw_flush;
+ }
+ 
+ static void dacr_write(CPUARMState *env, const ARMCPRegInfo *ri, uint64_t value)
+@@ -1004,18 +1018,18 @@
+      * we must invalidate all TLBs below EL3.
+      */
+     if (changed & (SCR_NS | SCR_NSE)) {
+-        tlb_flush_by_mmuidx(env_cpu(env), (ARMMMUIdxBit_E10_0 |
+-                                           ARMMMUIdxBit_E10_0_GCS |
+-                                           ARMMMUIdxBit_E20_0 |
+-                                           ARMMMUIdxBit_E20_0_GCS |
+-                                           ARMMMUIdxBit_E10_1 |
+-                                           ARMMMUIdxBit_E10_1_PAN |
+-                                           ARMMMUIdxBit_E10_1_GCS |
+-                                           ARMMMUIdxBit_E20_2 |
+-                                           ARMMMUIdxBit_E20_2_PAN |
+-                                           ARMMMUIdxBit_E20_2_GCS |
+-                                           ARMMMUIdxBit_E2 |
+-                                           ARMMMUIdxBit_E2_GCS));
++        tlb_flush_not_hw(env_cpu(env), (ARMMMUIdxBit_E10_0 |
++                                        ARMMMUIdxBit_E10_0_GCS |
++                                        ARMMMUIdxBit_E20_0 |
++                                        ARMMMUIdxBit_E20_0_GCS |
++                                        ARMMMUIdxBit_E10_1 |
++                                        ARMMMUIdxBit_E10_1_PAN |
++                                        ARMMMUIdxBit_E10_1_GCS |
++                                        ARMMMUIdxBit_E20_2 |
++                                        ARMMMUIdxBit_E20_2_PAN |
++                                        ARMMMUIdxBit_E20_2_GCS |
++                                        ARMMMUIdxBit_E2 |
++                                        ARMMMUIdxBit_E2_GCS));
+     }
+ }
+ 
+@@ -1521,6 +1535,12 @@
+ {
+     ARMCPU *cpu = env_archcpu(env);
+ 
++    if (cpu->gt_cntfrq_hz == 24000000) {
++        if (cpu_hw_counter) {
++            return cpu_hw_counter();
++        }
++        return muldiv64(qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL), 24, 1000);
++    }
+     return qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) / gt_cntfrq_period_ns(cpu);
+ }
+ 
+@@ -1714,6 +1734,9 @@
+          */
+         if (nexttick > INT64_MAX / gt_cntfrq_period_ns(cpu)) {
+             timer_mod_ns(cpu->gt_timer[timeridx], INT64_MAX);
++        } else if (cpu->gt_cntfrq_hz == 24000000) {
++            timer_mod_ns(cpu->gt_timer[timeridx],
++                         muldiv64(nexttick, 1000, 24) + 1);
+         } else {
+             timer_mod(cpu->gt_timer[timeridx], nexttick);
+         }
+@@ -1727,6 +1750,11 @@
+     gt_update_irq(cpu, timeridx);
+ }
+ 
++void arm_gt_recalc_virt(ARMCPU *cpu)
++{
++    gt_recalc_timer(cpu, GTIMER_VIRT);
++}
++
+ static void gt_timer_reset(CPUARMState *env, const ARMCPRegInfo *ri,
+                            int timeridx)
+ {
+@@ -2965,7 +2993,7 @@
+          * With LPAE the TTBCR could result in a change of ASID
+          * via the TTBCR.A1 bit, so do a TLB flush.
+          */
+-        tlb_flush(CPU(cpu));
++        tlb_flush_not_hw(CPU(cpu), MAKE_64BIT_MASK(0, NB_MMU_MODES));
+     }
+     raw_write(env, ri, value);
+ }
+@@ -2976,7 +3004,7 @@
+     ARMCPU *cpu = env_archcpu(env);
+ 
+     /* For AArch64 the A1 bit could result in a change of ASID, so TLB flush. */
+-    tlb_flush(CPU(cpu));
++    tlb_flush_not_hw(CPU(cpu), MAKE_64BIT_MASK(0, NB_MMU_MODES));
+     raw_write(env, ri, value);
+ }
+ 
+@@ -2989,7 +3017,7 @@
+     if (cpreg_field_type(ri) == MO_64 &&
+         extract64(raw_read(env, ri) ^ value, 48, 16) != 0) {
+         cpu->old_ttbr0_valid = false;
+-        tlb_flush(CPU(cpu));
++        tlb_flush_not_hw(CPU(cpu), MAKE_64BIT_MASK(0, NB_MMU_MODES));
+     } else if (cpu->keeps_translations &&
+                ri->fieldoffset == offsetof(CPUARMState, cp15.ttbr0_el[1])) {
+         cpu->old_ttbr0 = raw_read(env, ri);
+@@ -3026,7 +3054,7 @@
+      * the stage2 and combined stage 1&2 tlbs (EL10_1 and EL10_0).
+      */
+     if (extract64(raw_read(env, ri) ^ value, 48, 16) != 0) {
+-        tlb_flush_by_mmuidx(cs, alle1_tlbmask(env));
++        tlb_flush_not_hw(cs, alle1_tlbmask(env));
+     }
+     raw_write(env, ri, value);
+ }
+@@ -3510,7 +3538,7 @@
+     raw_write(env, ri, value);
+ 
+     /* This may enable/disable the MMU, so do a TLB flush.  */
+-    tlb_flush(CPU(cpu));
++    tlb_flush_not_hw(CPU(cpu), MAKE_64BIT_MASK(0, NB_MMU_MODES));
+ }
+ 
+ static void mdcr_el3_write(CPUARMState *env, const ARMCPRegInfo *ri,
+@@ -3975,7 +4003,7 @@
+      */
+     if ((env->cp15.hcr_el2 ^ value) &
+         (HCR_VM | HCR_PTW | HCR_DC | HCR_DCT | HCR_FWB | HCR_NV | HCR_NV1)) {
+-        tlb_flush(CPU(cpu));
++        tlb_flush_not_hw(CPU(cpu), MAKE_64BIT_MASK(0, NB_MMU_MODES));
+     }
+     hcr_change_timer = (env->cp15.hcr_el2 ^ value) &
+                        (HCR_E2H | HCR_TGE);
+--- a/target/arm/internals.h
++++ b/target/arm/internals.h
+@@ -2012,6 +2012,8 @@
+ 
+ /* Return the current value of the system counter in ticks */
+ uint64_t gt_get_countervalue(CPUARMState *env);
++/* After CNTV_CTL or CNTV_CVAL changed; with the BQL */
++void arm_gt_recalc_virt(ARMCPU *cpu);
+ /*
+  * Return the currently applicable offset between the system counter
+  * and the counter for the specified timer, as used for direct register
+--- a/target/arm/hvf/meson.build
++++ b/target/arm/hvf/meson.build
+@@ -1,3 +1,4 @@
+ arm_system_ss.add(when: [hvf, 'CONFIG_HVF'], if_true: files(
+   'hvf.c',
++  'm4.c',
+ ))

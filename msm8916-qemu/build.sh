@@ -16,7 +16,10 @@ cd "$src"
 
 for f in $(cd "$here/overlay" && find . -type f); do
     # Only touch changed files, so ninja does not rebuild everything
-    cmp -s "$here/overlay/$f" "$f" || install -D -m 644 "$here/overlay/$f" "$f"
+    cmp -s "$here/overlay/$f" "$f" || {
+        mkdir -p "$(dirname "$f")"
+        install -m 644 "$here/overlay/$f" "$f"
+    }
 done
 
 # Changes to QEMU's own files: apply all of them to the original files elsewhere
@@ -86,6 +89,9 @@ config FAIRPHONE4
     select HX83112A
     select MSM_A6XX
     select MSM_MDSS
+    select CAMERA_CHIP
+    select PM8008
+    select QCOM_CCI
     select QCOM_GENI_I2C
     select QCOM_GENI_UART
     select QCOM_IPCC
@@ -97,7 +103,11 @@ config FAIRPHONE4
     select SM6350_GCC
     select SM6350_TLMM
     select SM7225_CAMERA
+    select SM7225_CDM
+    select SM7225_ICP
+    select SM7225_IFE
     select SM7225_OTHER
+    select ST21NFC
     select QCOM_PKA
     select UNIMP'
 device() { # directory symbol sources [selected symbols]
@@ -115,6 +125,7 @@ device hw/display MSM_A6XX "'msm_a6xx.c', 'msm_a6xx_gmu.c', 'msm_a6xx_draw.c',
     'msm_a6xx_shader.c', 'msm_a6xx_surface.c', 'msm_a6xx_texture.c'"
 device hw/dma QCOM_BAM "'qcom_bam.c'"
 device hw/i2c MSM_QUP_I2C "'msm_qup_i2c.c'" I2C
+device hw/i2c QCOM_CCI "'qcom_cci.c'" I2C
 device hw/i2c QCOM_GENI_I2C "'qcom_geni_i2c.c'" I2C
 device hw/input HX83112A "'hx83112a.c'" I2C
 device hw/input FT6436 "'ft6436.c'" I2C
@@ -137,7 +148,13 @@ device hw/misc QCOM_PKA "'qcom_pka.c'"
 device hw/misc QCOM_PMIC_ARB "'qcom_pmic_arb.c'"
 device hw/misc QCOM_RPMH "'qcom_rpmh.c'"
 device hw/misc SM6350_GCC "'sm6350_gcc.c'"
+device hw/misc ST21NFC "'st21nfc.c'" I2C
 device hw/misc SM7225_CAMERA "'sm7225_camera.c'"
+device hw/misc CAMERA_CHIP "'camera_chip.c'" I2C
+device hw/misc PM8008 "'pm8008.c'" I2C
+device hw/misc SM7225_ICP "'sm7225_icp.c'"
+device hw/misc SM7225_CDM "'sm7225_cdm.c'"
+device hw/misc SM7225_IFE "'sm7225_ife.c'"
 device hw/misc SM7225_OTHER "'sm7225_other.c'"
 device hw/misc MSM8916_GCC "'msm8916_gcc.c'"
 device hw/misc MSM8916_MPM "'msm8916_mpm.c'"
@@ -155,9 +172,18 @@ device hw/usb MSM_CI_UDC "'msm_ci_udc.c'" USBIP_EXPORT
 device hw/usb QCOM_DWC3_UDC "'qcom_dwc3_udc.c'" USBIP_EXPORT
 device hw/sd MSM_SDHCI "'msm_sdhci.c'" SDHCI
 # arm_common_ss is consumed at the end of this file, so insert before that
-grep -q CONFIG_MSM8916 hw/arm/meson.build || sed -i \
-    "/CONFIG_FSL_IMX8MM_EVK/a arm_common_ss.add(when: 'CONFIG_MSM8916', if_true: files('msm8916.c'))\narm_common_ss.add(when: 'CONFIG_MSM8916_BOARDS', if_true: files('msm8916_boards.c'))\narm_common_ss.add(when: 'CONFIG_FAIRPHONE4', if_true: files('fairphone4.c', 'qcom_aop.c'))" \
-    hw/arm/meson.build
+grep -q CONFIG_MSM8916 hw/arm/meson.build || python3 -c '
+p = "hw/arm/meson.build"
+s = open(p).read()
+needle = "CONFIG_FSL_IMX8MM_EVK"
+i = s.index("\n", s.index(needle)) + 1
+ins = (
+    "arm_common_ss.add(when: '\''CONFIG_MSM8916'\'', if_true: files('\''msm8916.c'\''))\n"
+    "arm_common_ss.add(when: '\''CONFIG_MSM8916_BOARDS'\'', if_true: files('\''msm8916_boards.c'\''))\n"
+    "arm_common_ss.add(when: '\''CONFIG_FAIRPHONE4'\'', if_true: files('\''fairphone4.c'\'', '\''qcom_aop.c'\''))\n"
+)
+open(p, "w").write(s[:i] + ins + s[i:])
+'
 
 # Optimised for this computer: the phone is slow enough as it is
 mkdir -p "$build" && cd "$build"
@@ -165,4 +191,7 @@ mkdir -p "$build" && cd "$build"
     --disable-gtk --disable-sdl --disable-vnc --disable-werror \
     --disable-qom-cast-debug --enable-lto --extra-cflags=-march=native \
     -Doptimization=3
-ninja -j "${JOBS:-$(( $(nproc) * 3 / 4 ))}" qemu-system-aarch64 qemu-img
+cpus=$(nproc 2>/dev/null || sysctl -n hw.ncpu 2>/dev/null || echo 4)
+jobs=$(( cpus * 3 / 4 ))
+[ "$jobs" -ge 1 ] || jobs=1
+ninja -j "${JOBS:-$jobs}" qemu-system-aarch64 qemu-img

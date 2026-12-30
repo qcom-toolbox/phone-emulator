@@ -22,12 +22,14 @@
 #include "migration/vmstate.h"
 #include "qapi/error.h"
 #include "qemu/bswap.h"
+#include "qemu/error-report.h"
 #include "qemu/log.h"
 #include "qemu/main-loop.h"
 #include "qemu/memalign.h"
 #include "qemu/module.h"
 #include "qemu/rcu.h"
 #include "qemu/timer.h"
+#include "qemu/units.h"
 #include "system/address-spaces.h"
 #include "system/dma.h"
 #include "system/runstate.h"
@@ -155,6 +157,7 @@
 #define POLL_REGISTER           0
 #define POLL_MEMORY             1
 #define POLL_SCRATCH            2
+#define REG_TEST_UPDATE         BIT(31)
 #define COND_REG_MODE(v)        extract32(v, 28, 4)
 #define COND_PREDICATE          1
 #define COND_REG_COMPARE        2
@@ -641,6 +644,13 @@ static A6xxNext a6xx_command(MsmA6xxState *s, A6xxCp *cp, uint8_t opcode,
         }
         break;
     case CP_REG_TEST:
+        if (p[0] & REG_TEST_UPDATE) {
+            /* No test: the command itself has the new predicate bits */
+            if (n >= 3) {
+                cp->predicate = (cp->predicate & ~p[1]) | (p[2] & p[1]);
+            }
+            break;
+        }
         val = a6xx_reg_read(s, extract32(p[0], 0, 18));
         cp->predicate = deposit32(cp->predicate, extract32(p[0], 26, 5), 1,
                                   val >> extract32(p[0], 20, 5));
@@ -911,6 +921,62 @@ static A6xxNext a6xx_run_buffer(MsmA6xxState *s, A6xxCp *cp, uint64_t addr,
     return next;
 }
 
+/*
+ * Linux takes a job for hung after two seconds, "adreno_drawobj_timeout". It
+ * then ends the context of the program, and Android's central process is one
+ * that crashes from that: the display goes off, and everything starts again.
+ * This model can need longer, so it raises the limit in the memory of Linux.
+ * The number is found by what is around it, which is there only once.
+ */
+#define LINUX_FIRST             0x80080000
+#define LINUX_LAST              0xbfe80000
+#define LINUX_STEP              0x200000
+#define LINUX_MAGIC_OFFSET      0x38
+#define LINUX_MAGIC             0x644d5241
+#define LINUX_SIZE_OFFSET       0x10
+#define JOB_LIMIT_WORD          2
+#define JOB_LIMIT_MS            30000
+
+static void a6xx_raise_job_limit(void)
+{
+    static const uint32_t around[] = {
+        0, 0, const_le32(2000), const_le32(5), 0, 0
+    };
+
+    for (hwaddr base = LINUX_FIRST; base <= LINUX_LAST; base += LINUX_STEP) {
+        uint32_t magic = 0, limit = cpu_to_le32(JOB_LIMIT_MS);
+        uint64_t size = 0;
+        g_autofree uint8_t *image = NULL;
+        uint8_t *found;
+
+        address_space_read(&address_space_memory, base + LINUX_MAGIC_OFFSET,
+                           MEMTXATTRS_UNSPECIFIED, &magic, sizeof(magic));
+        address_space_read(&address_space_memory, base + LINUX_SIZE_OFFSET,
+                           MEMTXATTRS_UNSPECIFIED, &size, sizeof(size));
+        size = le64_to_cpu(size);
+        if (le32_to_cpu(magic) != LINUX_MAGIC || size > 128 * MiB) {
+            continue;
+        }
+        image = g_malloc(size);
+        if (address_space_read(&address_space_memory, base,
+                               MEMTXATTRS_UNSPECIFIED, image, size)) {
+            continue;
+        }
+        found = memmem(image, size, around, sizeof(around));
+        if (found && !memmem(found + 4, image + size - found - 4, around,
+                             sizeof(around))) {
+            address_space_write(&address_space_memory,
+                                base + (found - image) + JOB_LIMIT_WORD * 4,
+                                MEMTXATTRS_UNSPECIFIED, &limit, sizeof(limit));
+            info_report("%s: jobs may take %d s", TYPE_MSM_A6XX,
+                        JOB_LIMIT_MS / 1000);
+            return;
+        }
+    }
+    warn_report("%s: Linux may end programs whose pictures take 2 s",
+                TYPE_MSM_A6XX);
+}
+
 static void a6xx_run_ring(MsmA6xxState *s, A6xxCp *cp)
 {
     while (a6xx_pause(s, cp, false)) {
@@ -954,6 +1020,10 @@ static void *a6xx_thread(void *opaque)
         if (runstate_is_running() && a6xx_is_busy(s)) {
             uint32_t before = s->regs[CP_RB_RPTR];
 
+            if (!s->patient) {
+                s->patient = true;
+                a6xx_raise_job_limit();
+            }
             s->busy = true;
             a6xx_run_ring(s, &cp);
             s->busy = false;
@@ -1016,6 +1086,7 @@ static const MemoryRegionOps a6xx_gmu_ops = {
 
 static void a6xx_reset_hold(Object *obj, ResetType type)
 {
+    MSM_A6XX(obj)->patient = false;
     a6xx_reset_regs(MSM_A6XX(obj));
     a6xx_gmu_reset(MSM_A6XX(obj));
 }

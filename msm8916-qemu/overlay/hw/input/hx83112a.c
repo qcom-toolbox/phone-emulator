@@ -67,6 +67,12 @@ OBJECT_DECLARE_SIMPLE_TYPE(Hx83112aState, HX83112A_TOUCH)
 /* Time between two reports while a finger is down */
 #define REPORT_NS               (10 * SCALE_MS)
 
+/*
+ * Movements that wait for software to read the one before. A busy phone would
+ * otherwise see only the start and the end of a quick swipe, or neither.
+ */
+#define QUEUE_SIZE              64
+
 #define MEMORY_WORDS            1024    /* Different ones that can be written */
 
 struct Hx83112aState {
@@ -89,10 +95,15 @@ struct Hx83112aState {
     uint8_t events[EVENT_BYTES];
     bool in_reset;
 
-    int32_t x;
+    int32_t x;              /* Now */
     int32_t y;
-    bool pressed;           /* Now */
-    bool touched;           /* At any time since the last report */
+    bool pressed;
+    uint16_t queue_x[QUEUE_SIZE];
+    uint16_t queue_y[QUEUE_SIZE];
+    bool queue_down[QUEUE_SIZE];
+    uint32_t queue_first;
+    uint32_t queue_len;
+    bool unread;            /* Software has yet to read the last report */
     bool reported;          /* The last report had a finger */
 };
 
@@ -135,15 +146,16 @@ static void hx83112a_store(Hx83112aState *s, uint32_t addr, uint32_t val)
     }
 }
 
-static void hx83112a_set_events(Hx83112aState *s, bool down)
+static void hx83112a_set_events(Hx83112aState *s, bool down, uint32_t x,
+                                uint32_t y)
 {
     uint8_t sum = 0;
 
     memset(s->events, 0, sizeof(s->events));
     memset(s->events, 0xff, EVENT_SIZE);
     if (down) {
-        stw_be_p(s->events, s->x);
-        stw_be_p(s->events + 2, s->y);
+        stw_be_p(s->events, x);
+        stw_be_p(s->events + 2, y);
         s->events[EVENT_SIZE] = EVENT_FINGER_SIZE;
     }
     s->events[EVENT_COUNT] = down ? 1 : 0xff;
@@ -153,19 +165,42 @@ static void hx83112a_set_events(Hx83112aState *s, bool down)
     s->events[EVENT_CHECKSUM] = -sum;
 }
 
+static void hx83112a_queue(Hx83112aState *s)
+{
+    uint32_t last = (s->queue_first + s->queue_len - 1) % QUEUE_SIZE;
+
+    /* If it is full, a movement replaces the one before; the rest stays */
+    if (!s->queue_len || s->queue_down[last] != s->pressed ||
+        s->queue_len < QUEUE_SIZE - 1) {
+        if (s->queue_len == QUEUE_SIZE) {
+            return;
+        }
+        last = (last + 1) % QUEUE_SIZE;
+        s->queue_len++;
+    }
+    s->queue_x[last] = s->x;
+    s->queue_y[last] = s->y;
+    s->queue_down[last] = s->pressed;
+}
+
 static void hx83112a_report(void *opaque)
 {
     Hx83112aState *s = opaque;
-    bool down = s->pressed || s->touched;
+    uint32_t i = s->queue_first;
 
-    if (s->in_reset || (!down && !s->reported)) {
+    if (s->in_reset || (!s->queue_len && !s->reported)) {
         return;
     }
-    hx83112a_set_events(s, down);
-    s->touched = false;
-    s->reported = down;
+    if (!s->unread && s->queue_len) {
+        s->reported = s->queue_down[i];
+        hx83112a_set_events(s, s->reported, s->queue_x[i], s->queue_y[i]);
+        s->queue_first = (i + 1) % QUEUE_SIZE;
+        s->queue_len--;
+        s->unread = true;
+    }
+    /* A finger that stays where it is is reported again and again */
     qemu_irq_lower(s->irq);
-    if (down) {
+    if (s->reported || s->queue_len) {
         timer_mod(s->timer, qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) + REPORT_NS);
     }
 }
@@ -190,7 +225,6 @@ static void hx83112a_input_event(DeviceState *dev, QemuConsole *src,
     } else if (evt->type == INPUT_EVENT_KIND_BTN &&
                evt->btn.button == INPUT_BUTTON_LEFT) {
         s->pressed = evt->btn.down;
-        s->touched |= s->pressed;
     }
 }
 
@@ -198,7 +232,15 @@ static void hx83112a_input_sync(DeviceState *dev)
 {
     Hx83112aState *s = HX83112A_TOUCH(dev);
 
-    if ((s->pressed || s->touched) && !timer_pending(s->timer)) {
+    uint32_t last = (s->queue_first + s->queue_len - 1) % QUEUE_SIZE;
+    bool down = s->queue_len ? s->queue_down[last] : s->reported;
+
+    /* The chip sees nothing while it is off */
+    if (s->in_reset || (!s->pressed && !down)) {
+        return;
+    }
+    hx83112a_queue(s);
+    if (!timer_pending(s->timer)) {
         hx83112a_report(s);
     }
 }
@@ -235,6 +277,7 @@ static uint8_t hx83112a_recv(I2CSlave *i2c)
     case CMD_EVENTS:
         /* Reading them ends the interrupt */
         qemu_irq_raise(s->irq);
+        s->unread = false;
         return n < EVENT_BYTES ? s->events[n] : 0;
     }
     return s->regs[(uint8_t)(s->command + n)];
@@ -266,9 +309,10 @@ static void hx83112a_restart(Hx83112aState *s)
     memset(s->regs, 0, sizeof(s->regs));
     s->command = 0;
     s->count = s->address = s->data = s->mem_used = 0;
-    s->touched = false;
+    s->queue_first = s->queue_len = 0;
+    s->unread = false;
     s->reported = false;
-    hx83112a_set_events(s, false);
+    hx83112a_set_events(s, false, 0, 0);
     timer_del(s->timer);
 }
 
@@ -325,8 +369,8 @@ static const Property hx83112a_properties[] = {
 
 static const VMStateDescription vmstate_hx83112a = {
     .name = TYPE_HX83112A_TOUCH,
-    .version_id = 1,
-    .minimum_version_id = 1,
+    .version_id = 2,
+    .minimum_version_id = 2,
     .fields = (const VMStateField[]) {
         VMSTATE_I2C_SLAVE(parent_obj, Hx83112aState),
         VMSTATE_TIMER_PTR(timer, Hx83112aState),
@@ -343,7 +387,12 @@ static const VMStateDescription vmstate_hx83112a = {
         VMSTATE_INT32(x, Hx83112aState),
         VMSTATE_INT32(y, Hx83112aState),
         VMSTATE_BOOL(pressed, Hx83112aState),
-        VMSTATE_BOOL(touched, Hx83112aState),
+        VMSTATE_UINT16_ARRAY(queue_x, Hx83112aState, QUEUE_SIZE),
+        VMSTATE_UINT16_ARRAY(queue_y, Hx83112aState, QUEUE_SIZE),
+        VMSTATE_BOOL_ARRAY(queue_down, Hx83112aState, QUEUE_SIZE),
+        VMSTATE_UINT32(queue_first, Hx83112aState),
+        VMSTATE_UINT32(queue_len, Hx83112aState),
+        VMSTATE_BOOL(unread, Hx83112aState),
         VMSTATE_BOOL(reported, Hx83112aState),
         VMSTATE_END_OF_LIST()
     }

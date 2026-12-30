@@ -490,9 +490,12 @@ static void test_drawn_texture(void)
 
 static void test_video_texture(void)
 {
-    static const uint32_t formats[] = { A6XX_FMT_NV12, A6XX_FMT_YV12 };
+    static const uint32_t formats[] = {
+        A6XX_FMT_NV12, A6XX_FMT_NV12_4R, A6XX_FMT_YV12,
+    };
 
-    for (int i = 0; i < 2; i++) {
+    for (unsigned i = 0; i < ARRAY_SIZE(formats); i++) {
+        bool yv12 = formats[i] == A6XX_FMT_YV12;
         A6xxTexture t = {
             .desc = {
                 formats[i] << 22, 16 | 8 << 15, TEX_2D << 29 | 64 << 7, 0,
@@ -504,7 +507,7 @@ static void test_video_texture(void)
 
         /* 3, 5 has its colours at 1, 2 of the smaller planes */
         mem[0x1000 + 5 * 64 + 3] = 51;
-        if (formats[i] == A6XX_FMT_NV12) {
+        if (!yv12) {
             mem[0x2000 + 2 * 64 + 2] = 102;
             mem[0x2000 + 2 * 64 + 3] = 204;
         } else {
@@ -512,7 +515,7 @@ static void test_video_texture(void)
             mem[0x3000 + 2 * 64 + 1] = 204;
         }
         texture_decode(g, &t);
-        EQ(t.planes, 2 + i);
+        EQ(t.planes, yv12 ? 3 : 2);
         EQ(t.levels, 1);
         video_sample(g, &t, &s, 0, false, 3.7f, 5.2f, c);
         EQ(lrintf(c[0] * 255), 51);

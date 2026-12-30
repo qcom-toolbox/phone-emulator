@@ -44,6 +44,7 @@ struct MsmA6xxState {
     bool busy;
     /* Counts resets, to notice one that came while drawing */
     uint32_t resets;
+    bool patient;               /* a6xx_raise_job_limit() has run */
     struct MsmA6xxGfx *gfx;
 
     /* Where the SMMU is that translates its addresses, and which bank */

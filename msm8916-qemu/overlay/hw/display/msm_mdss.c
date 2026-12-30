@@ -8,8 +8,7 @@
  * DSI command transfers to and from the panel. Compressed pictures (UBWC) are
  * read as tiles only, as the model of the graphics processor stores them. Not
  * modelled: YUV formats, colour processing, writeback, the cursor,
- * command-mode panels, DisplayPort and, on the SM6350, more than one picture
- * for each pipe.
+ * command-mode panels and DisplayPort.
  *
  * Registers from Little Kernel (platform/msm_shared/mdp5.c, mipi_dsi.c) and
  * the Linux drivers (drivers/gpu/drm/msm).
@@ -53,6 +52,7 @@
 #define CTL_SW_RESET            0x30
 #define CTL_LAYER0_EXT          0x40
 #define CTL_LAYER0_EXT2         0x70
+#define CTL_LAYER0_EXT3         0xa0
 #define NUM_CTLS                5
 
 #define MDP_LM0                 0x45000
@@ -74,6 +74,18 @@
 #define SSPP_SRC_OP_MODE        0x38
 #define SSPP_SRC_CONSTANT_COLOR 0x3c
 #define SSPP_CURRENT_SRC0_ADDR  0xa4
+/* The second picture of a pipe; its stride is in the upper half of YSTRIDE0 */
+#define SSPP_SRC1_ADDR          0x18
+#define SSPP_OUT_SIZE_REC1      0x160
+#define SSPP_OUT_XY_REC1        0x164
+#define SSPP_SRC_XY_REC1        0x168
+#define SSPP_SRC_SIZE_REC1      0x16c
+#define SSPP_MULTIRECT_OPMODE   0x170
+#define   MULTIRECT_SECOND          BIT(1)
+#define SSPP_SRC_FORMAT_REC1    0x174
+#define SSPP_SRC_UNPACK_REC1    0x178
+#define SSPP_SRC_OP_MODE_REC1   0x17c
+#define SSPP_CONSTANT_COLOR_REC1 0x180
 #define OP_MODE_FLIP_LR         BIT(13)
 #define OP_MODE_FLIP_UD         BIT(14)
 
@@ -148,7 +160,23 @@ typedef struct MdssPipe {
     uint8_t shift;
     uint32_t high_reg;      /* None if 0 */
     uint8_t high_shift;
+    /* All four bits for the second picture */
+    uint32_t second_reg;    /* None if 0 */
+    uint8_t second_shift;
 } MdssPipe;
+
+/* Where the registers are that each of the two pictures of a pipe has */
+static const struct {
+    uint32_t addr, src_size, src_xy, out_size, out_xy;
+    uint32_t format, unpack, op_mode, color;
+} mdss_rects[] = {
+    { SSPP_SRC0_ADDR, SSPP_SRC_SIZE, SSPP_SRC_XY, SSPP_OUT_SIZE, SSPP_OUT_XY,
+      SSPP_SRC_FORMAT, SSPP_SRC_UNPACK, SSPP_SRC_OP_MODE,
+      SSPP_SRC_CONSTANT_COLOR },
+    { SSPP_SRC1_ADDR, SSPP_SRC_SIZE_REC1, SSPP_SRC_XY_REC1,
+      SSPP_OUT_SIZE_REC1, SSPP_OUT_XY_REC1, SSPP_SRC_FORMAT_REC1,
+      SSPP_SRC_UNPACK_REC1, SSPP_SRC_OP_MODE_REC1, SSPP_CONSTANT_COLOR_REC1 },
+};
 
 static const MdssPipe msm8916_pipes[] = {
     { 0x05000, CTL_LAYER0, 0 },     /* VIG0 */
@@ -158,10 +186,11 @@ static const MdssPipe msm8916_pipes[] = {
 };
 
 static const MdssPipe sm6350_pipes[] = {
-    { 0x05000, CTL_LAYER0, 0, CTL_LAYER0_EXT, 0 },          /* VIG0 */
-    { 0x25000, CTL_LAYER0, 18, CTL_LAYER0_EXT, 16 },        /* DMA0 */
-    { 0x27000, CTL_LAYER0, 21, CTL_LAYER0_EXT, 18 },        /* DMA1 */
-    { 0x29000, CTL_LAYER0_EXT2, 0, CTL_LAYER0_EXT2, 3 },    /* DMA2 */
+    /* VIG0, DMA0, DMA1 and DMA2 */
+    { 0x05000, CTL_LAYER0, 0, CTL_LAYER0_EXT, 0, CTL_LAYER0_EXT3, 0 },
+    { 0x25000, CTL_LAYER0, 18, CTL_LAYER0_EXT, 16, CTL_LAYER0_EXT2, 8 },
+    { 0x27000, CTL_LAYER0, 21, CTL_LAYER0_EXT, 18, CTL_LAYER0_EXT2, 12 },
+    { 0x29000, CTL_LAYER0_EXT2, 0, CTL_LAYER0_EXT2, 3, CTL_LAYER0_EXT2, 16 },
 };
 
 struct MsmMdssChip {
@@ -264,12 +293,19 @@ static void mdss_vsync(void *opaque)
                         MDSS_PIXEL_CLOCK_DEFAULT_HZ);
 }
 
-/* 0 if a pipe is not used, 1 for the lowest layer */
-static unsigned mdss_pipe_stage(MsmMdssState *s, int ctl, const MdssPipe *p)
+/* 0 if a picture of a pipe is not used, 1 for the lowest layer */
+static unsigned mdss_pipe_stage(MsmMdssState *s, int ctl, const MdssPipe *p,
+                                unsigned rect)
 {
-    unsigned stage = extract32(*mdss_reg(s, MDP_CTL(ctl) + p->reg), p->shift,
-                               3);
+    unsigned stage;
 
+    if (rect) {
+        return p->second_reg && (*mdss_reg(s, p->base + SSPP_MULTIRECT_OPMODE) &
+                                 MULTIRECT_SECOND) ?
+               extract32(*mdss_reg(s, MDP_CTL(ctl) + p->second_reg),
+                         p->second_shift, 4) : 0;
+    }
+    stage = extract32(*mdss_reg(s, MDP_CTL(ctl) + p->reg), p->shift, 3);
     if (p->high_reg) {
         stage |= extract32(*mdss_reg(s, MDP_CTL(ctl) + p->high_reg),
                            p->high_shift, 1) << 3;
@@ -281,7 +317,8 @@ static unsigned mdss_pipe_stage(MsmMdssState *s, int ctl, const MdssPipe *p)
 static void mdss_flush(MsmMdssState *s, int ctl)
 {
     uint32_t mix = *mdss_reg(s, MDP_CTL(ctl) + CTL_LAYER0) |
-                   *mdss_reg(s, MDP_CTL(ctl) + CTL_LAYER0_EXT2);
+                   *mdss_reg(s, MDP_CTL(ctl) + CTL_LAYER0_EXT2) |
+                   *mdss_reg(s, MDP_CTL(ctl) + CTL_LAYER0_EXT3);
     uint32_t out = *mdss_reg(s, MDP_LM0 + LM_OUT_SIZE);
     unsigned n = 0;
 
@@ -295,27 +332,29 @@ static void mdss_flush(MsmMdssState *s, int ctl)
     s->border[1] = *mdss_reg(s, MDP_LM0 + LM_BORDER_COLOR_0 + 4);
 
     for (unsigned stage = 1; stage < 16; stage++) {
-        for (unsigned p = 0; p < s->chip->num_pipes; p++) {
+        for (unsigned i = 0; i < s->chip->num_pipes * 2; i++) {
+            unsigned p = i / 2, rect = i % 2;
             uint32_t base = s->chip->pipes[p].base;
             MsmMdssLayer *l = &s->layer[n];
 
             if (n == MSM_MDSS_MAX_LAYERS ||
-                mdss_pipe_stage(s, ctl, &s->chip->pipes[p]) != stage) {
+                mdss_pipe_stage(s, ctl, &s->chip->pipes[p], rect) != stage) {
                 continue;
             }
             l->pipe = p;
             l->stage = stage;
-            l->addr = *mdss_reg(s, base + SSPP_SRC0_ADDR);
-            l->stride = *mdss_reg(s, base + SSPP_SRC_YSTRIDE0) & 0xffff;
-            l->src_size = *mdss_reg(s, base + SSPP_SRC_SIZE);
-            l->src_xy = *mdss_reg(s, base + SSPP_SRC_XY);
-            l->out_size = *mdss_reg(s, base + SSPP_OUT_SIZE);
-            l->out_xy = *mdss_reg(s, base + SSPP_OUT_XY);
-            l->format = *mdss_reg(s, base + SSPP_SRC_FORMAT);
-            l->unpack = *mdss_reg(s, base + SSPP_SRC_UNPACK);
-            l->op_mode = *mdss_reg(s, base + SSPP_SRC_OP_MODE);
+            l->addr = *mdss_reg(s, base + mdss_rects[rect].addr);
+            l->stride = extract32(*mdss_reg(s, base + SSPP_SRC_YSTRIDE0),
+                                  rect * 16, 16);
+            l->src_size = *mdss_reg(s, base + mdss_rects[rect].src_size);
+            l->src_xy = *mdss_reg(s, base + mdss_rects[rect].src_xy);
+            l->out_size = *mdss_reg(s, base + mdss_rects[rect].out_size);
+            l->out_xy = *mdss_reg(s, base + mdss_rects[rect].out_xy);
+            l->format = *mdss_reg(s, base + mdss_rects[rect].format);
+            l->unpack = *mdss_reg(s, base + mdss_rects[rect].unpack);
+            l->op_mode = *mdss_reg(s, base + mdss_rects[rect].op_mode);
             if (l->format & FORMAT_SOLID_FILL) {
-                l->addr = *mdss_reg(s, base + SSPP_SRC_CONSTANT_COLOR);
+                l->addr = *mdss_reg(s, base + mdss_rects[rect].color);
             }
             /* Stage 1 is the base layer; blending starts above it */
             if (stage > 1) {
@@ -336,7 +375,9 @@ static void mdss_flush(MsmMdssState *s, int ctl)
                 l->fg_alpha = 0xff;
                 l->bg_alpha = 0;
             }
-            *mdss_reg(s, base + SSPP_CURRENT_SRC0_ADDR) = l->addr;
+            if (!rect) {
+                *mdss_reg(s, base + SSPP_CURRENT_SRC0_ADDR) = l->addr;
+            }
             n++;
         }
     }
@@ -1181,13 +1222,13 @@ static const VMStateDescription vmstate_mdss_layer = {
 
 static const VMStateDescription vmstate_mdss = {
     .name = TYPE_MSM_MDSS,
-    .version_id = 1,
+    .version_id = 2,
     .minimum_version_id = 1,
     .fields = (const VMStateField[]) {
         VMSTATE_UINT32_ARRAY(regs, MsmMdssState, MSM_MDSS_MMIO_SIZE / 4),
         VMSTATE_UINT32_ARRAY(rscc, MsmMdssState, MSM_MDSS_RSCC_SIZE / 4),
-        VMSTATE_STRUCT_ARRAY(layer, MsmMdssState, MSM_MDSS_MAX_LAYERS, 1,
-                             vmstate_mdss_layer, MsmMdssLayer),
+        VMSTATE_STRUCT_SUB_ARRAY(layer, MsmMdssState, 0, 4, 1,
+                                 vmstate_mdss_layer, MsmMdssLayer),
         VMSTATE_UINT32(num_layers, MsmMdssState),
         VMSTATE_UINT32(width, MsmMdssState),
         VMSTATE_UINT32(height, MsmMdssState),
@@ -1195,6 +1236,9 @@ static const VMStateDescription vmstate_mdss = {
         VMSTATE_UINT32(frames, MsmMdssState),
         VMSTATE_INT64(frame_start, MsmMdssState),
         VMSTATE_TIMER_PTR(vsync, MsmMdssState),
+        VMSTATE_STRUCT_SUB_ARRAY(layer, MsmMdssState, 4,
+                                 MSM_MDSS_MAX_LAYERS - 4, 2,
+                                 vmstate_mdss_layer, MsmMdssLayer),
         VMSTATE_END_OF_LIST()
     }
 };

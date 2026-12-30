@@ -113,6 +113,8 @@ static const OtherRule other_rules[] = {
     /* Version of the camera, "Titan 170", and of its bus */
     { 0x0ac40000, 0x00010700, UINT32_MAX },
     { 0x0ac40004, 0x20000000, UINT32_MAX },
+    /* What it has: one unit that improves pictures (IPE), not two (bit 13) */
+    { 0x0ac40008, BIT(12), UINT32_MAX },
     /* Units that can say that they need much current: all of them. A guess. */
     { 0x01fed010, UINT32_MAX, UINT32_MAX },
     /* More that XBL waits for as it sets up clocks. What they are is not known */

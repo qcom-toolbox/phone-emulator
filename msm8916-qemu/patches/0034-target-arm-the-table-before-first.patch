@@ -1,0 +1,56 @@
+target/arm: the table before first, while the new one is not filled
+
+Follows "translations that outlive their table". After a restart, the memory
+that the UEFI of the Fairphone 4 takes for its new table is not empty: it has
+what Android left there. Depending on that, the UEFI did not get further than
+its list of the RAM. Look in the table before first, until EL1's translations
+are invalidated, if TTBR1_EL1 is off: Linux, which has both, changes its tables
+all the time and does not need this.
+
+--- a/target/arm/ptw.c
++++ b/target/arm/ptw.c
+@@ -1946,7 +1946,7 @@
+     ARMMMUIdx mmu_idx = ptw->in_mmu_idx;
+     int32_t level;
+     ARMVAParameters param;
+-    uint64_t ttbr;
++    uint64_t ttbr, other_ttbr = 0;
+     hwaddr descaddr, indexmask, indexmask_grainsize;
+     uint32_t tableattrs;
+     uint64_t page_size;
+@@ -2072,6 +2072,21 @@
+          * Note: This is always 0 on 64-bit EL2 and EL3.
+          */
+         goto do_translation_fault;
++    }
++
++    if (cpu->old_ttbr0_valid && ttbr != cpu->old_ttbr0 && aarch64 &&
++        (tcr & TTBCR_EPD1) &&
++        el == 1 && !regime_is_stage2(mmu_idx) && !param.select) {
++        /*
++         * Firmware with one table, which it may not have filled yet: there can
++         * be anything in the new one, so the one before it comes first.
++         */
++        other_ttbr = ttbr;
++        ttbr = cpu->old_ttbr0;
++    } else if (cpu->old_ttbr0_valid && ttbr != cpu->old_ttbr0 &&
++               el == 1 && !regime_is_stage2(mmu_idx) && !param.select) {
++        /* The TLB still has what the table before this one gave */
++        other_ttbr = cpu->old_ttbr0;
+     }
+ 
+  walk:
+@@ -2549,10 +2564,9 @@
+     return true;
+ 
+  do_translation_fault:
+-    if (cpu->old_ttbr0_valid && ttbr != cpu->old_ttbr0 && !param.epd &&
+-        el == 1 && !regime_is_stage2(mmu_idx) && !param.select) {
+-        /* The TLB still has what the table before this one gave */
+-        ttbr = cpu->old_ttbr0;
++    if (other_ttbr) {
++        ttbr = other_ttbr;
++        other_ttbr = 0;
+         goto walk;
+     }
+     fi->type = ARMFault_Translation;

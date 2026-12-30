@@ -17,8 +17,7 @@ OBJECT_DECLARE_SIMPLE_TYPE(Sm7225CameraState, SM7225_CAMERA)
 
 /* What kind of unit it is, for property "unit" */
 enum {
-    SM7225_CAMERA_COMMANDS,     /* Writes registers as told in memory (CDM) */
-    SM7225_CAMERA_PICTURES,     /* Front end for pictures (IFE) */
+    SM7225_CAMERA_PICTURES,     /* Front end for raw pictures (IFE lite) */
     SM7225_CAMERA_MOTION,       /* Finds motion between pictures (LRME) */
     SM7225_CAMERA_NUM_KINDS
 };

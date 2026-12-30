@@ -85,7 +85,8 @@ static void texture_decode(MsmA6xxGfx *g, A6xxTexture *t)
         .srgb = extract32(c[0], 2, 1),
     };
 
-    t->planes = s.fmt == A6XX_FMT_NV12 ? 2 : s.fmt == A6XX_FMT_YV12 ? 3 : 0;
+    t->planes = s.fmt == A6XX_FMT_NV12 || s.fmt == A6XX_FMT_NV12_4R ? 2 :
+                s.fmt == A6XX_FMT_YV12 ? 3 : 0;
     if (t->planes) {
         s.fmt = A6XX_FMT_R8;
         t->chroma_mid[0] = c[0] & BIT(16);

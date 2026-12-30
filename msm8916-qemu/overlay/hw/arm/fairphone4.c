@@ -18,10 +18,12 @@
  *  - The boot ROM is a substitute that is loaded with "-bios".
  *  - Without it, the always-on processor does not run, and the machine leaves
  *    a made-up command database in memory for Linux. See qcom_rpmh.c.
- *  - Of the devices behind I2C, only the touch controller is there.
+ *  - Of the devices behind I2C, only the touch controller and the NFC chip
+ *    are there.
  */
 
 #include "qemu/osdep.h"
+#include "accel/tcg/cpu-hw.h"
 #include "qapi/error.h"
 #include "qapi/visitor.h"
 #include "qemu/error-report.h"
@@ -41,8 +43,12 @@
 #include "hw/display/msm_a6xx.h"
 #include "hw/display/msm_mdss.h"
 #include "hw/gpio/sm6350_tlmm.h"
+#include "hw/i2c/qcom_cci.h"
 #include "hw/i2c/qcom_geni_i2c.h"
 #include "hw/input/hx83112a.h"
+#include "hw/misc/sm7225_icp.h"
+#include "hw/misc/sm7225_ife.h"
+#include "hw/misc/st21nfc.h"
 #include "hw/intc/arm_gicv3.h"
 #include "hw/misc/msm_ce.h"
 #include "hw/misc/msm_smmu.h"
@@ -52,7 +58,10 @@
 #include "hw/misc/qcom_pmic_arb.h"
 #include "hw/misc/qcom_rpmh.h"
 #include "hw/misc/sm6350_gcc.h"
+#include "hw/misc/camera_chip.h"
+#include "hw/misc/pm8008.h"
 #include "hw/misc/sm7225_camera.h"
+#include "hw/misc/sm7225_cdm.h"
 #include "hw/misc/sm7225_other.h"
 #include "hw/sd/msm_sdhci.h"
 #include "hw/timer/qct-qtimer.h"
@@ -74,7 +83,8 @@
 #define FP4_NUM_CPUS        8
 /* QEMU counts the always-on processor too */
 #define FP4_NUM_ALL_CPUS    (FP4_NUM_CPUS + 1)
-#define FP4_COUNTER_HZ      19200000
+/* On a Mac's own processor its counter cannot be changed */
+#define FP4_COUNTER_HZ      (use_m4() ? 24000000 : 19200000)
 #define FP4_NUM_SPIS        960
 
 #define FP4_UFS_BASE        0x01d84000
@@ -109,6 +119,17 @@
 #define FP4_TOUCH_ADDRESS   0x48
 #define FP4_TOUCH_RESET_GPIO 21
 #define FP4_TOUCH_IRQ_GPIO  22
+#define FP4_ICP_BASE        0x0ac00000
+#define FP4_ICP_SPI         463
+#define FP4_ICP_STREAM      0xca2
+#define FP4_CDM_BASE        0x0ac48000
+#define FP4_CDM_SPI         469
+#define FP4_CDM_STREAM      0xc80
+#define FP4_IFE_STREAM      0x820
+#define FP4_CAMERA_POWER_ADDRESS 0x08
+#define FP4_NFC_ADDRESS     0x08
+#define FP4_NFC_RESET_GPIO  6
+#define FP4_NFC_IRQ_GPIO    9
 /* A special cable pulls it low, for XBL to enter the emergency mode (EDL) */
 #define FP4_NO_EDL_CABLE_GPIO 87
 #define FP4_CE_BAM_BASE     0x01dc4000
@@ -175,6 +196,12 @@
 #define FP4_PPI_PMU         5
 #define FP4_PPI_GIC_MAINT   8
 
+/* An experiment: 64-bit code of EL1 and EL0 runs on an Apple processor */
+static bool use_m4(void)
+{
+    return cpu_hw_init && getenv("FP4_M4");
+}
+
 static const struct {
     hwaddr addr;
     int spi;
@@ -207,12 +234,44 @@ static const struct {
     int spi;
     int unit;
 } fp4_camera[] = {
-    { 0x0ac48000, 469, SM7225_CAMERA_COMMANDS },
-    { 0x0acaf000, 465, SM7225_CAMERA_PICTURES },
-    { 0x0acb6000, 467, SM7225_CAMERA_PICTURES },
-    { 0x0acbd000, 718, SM7225_CAMERA_PICTURES },
     { 0x0acc4000, 472, SM7225_CAMERA_PICTURES },
     { 0x0ac6b000, 476, SM7225_CAMERA_MOTION },
+};
+
+/* Front ends for pictures. Their decoders are right behind them. */
+static const struct {
+    hwaddr addr;
+    int spi;
+    int decoder_spi;
+} fp4_ife[] = {
+    { 0x0acaf000, 465, 464 },
+    { 0x0acb6000, 467, 466 },
+    { 0x0acbd000, 718, 717 },
+};
+
+static const struct {
+    hwaddr addr;
+    int spi;
+} fp4_cci[] = {
+    { 0x0ac4a000, 468 },
+    { 0x0ac4b000, 462 },
+};
+
+/* Chips of the camera modules: controller, its bus, address, and name */
+static const struct {
+    int cci;
+    const char *bus;
+    uint8_t addr;
+    uint16_t id;
+} fp4_camera_chips[] = {
+    { 0, "i2c0", 0x1a, 0x0582 },        /* Main camera */
+    { 0, "i2c0", 0x50, 0 },             /* Its data, empty */
+    { 0, "i2c0", 0x28, 0 },             /* Moves its lens to focus */
+    { 0, "i2c0", 0x30, 0 },             /* Moves its lens against shaking */
+    { 0, "i2c1", 0x1a, 0x0582 },        /* Ultra-wide camera */
+    { 0, "i2c1", 0x50, 0 },             /* Its data, empty */
+    { 1, "i2c0", 0x10, 0x0576 },        /* Front camera */
+    { 1, "i2c0", 0x50, 0 },             /* Its data, empty */
 };
 
 /* Which interrupts the pins of the PDC are */
@@ -606,9 +665,9 @@ static void fp4_create_gpu(MachineState *machine, DeviceState *gic)
     sysbus_connect_irq(sbd, 2, qdev_get_gpio_in(gic, FP4_GPU_GMU_SPI));
 }
 
-static I2CBus *fp4_touch_bus(MachineState *machine)
+static I2CBus *fp4_i2c_bus(MachineState *machine, const char *name)
 {
-    Object *obj = object_resolve_path_component(OBJECT(machine), "i2c8");
+    Object *obj = object_resolve_path_component(OBJECT(machine), name);
 
     return QCOM_GENI_I2C(obj)->bus;
 }
@@ -625,7 +684,7 @@ static DeviceState *fp4_create_dma_devices(MachineState *machine,
     DeviceState *ufs = qdev_new(TYPE_QCOM_UFS), *dev = ufs;
     SysBusDevice *sbd = SYS_BUS_DEVICE(dev);
     MemoryRegion *stream, *usb_stream, *qup0_stream, *qup1_stream;
-    MemoryRegion *display_stream;
+    MemoryRegion *display_stream, *icp_stream, *cdm_stream, *ife_stream;
     int bank = 0;
     g_autofree char *serial = NULL;
 
@@ -643,6 +702,12 @@ static DeviceState *fp4_create_dma_devices(MachineState *machine,
                                       FP4_QUP1_STREAM);
     display_stream = msm_smmu_add_stream(MSM_SMMU(smmu), "fp4.display-dma",
                                          FP4_DISPLAY_STREAM);
+    icp_stream = msm_smmu_add_stream(MSM_SMMU(smmu), "fp4.icp-dma",
+                                     FP4_ICP_STREAM);
+    cdm_stream = msm_smmu_add_stream(MSM_SMMU(smmu), "fp4.cdm-dma",
+                                     FP4_CDM_STREAM);
+    ife_stream = msm_smmu_add_stream(MSM_SMMU(smmu), "fp4.ife-dma",
+                                     FP4_IFE_STREAM);
     sysbus_realize_and_unref(SYS_BUS_DEVICE(smmu), &error_fatal);
     sysbus_mmio_map(SYS_BUS_DEVICE(smmu), 0, FP4_SMMU_BASE);
     for (int i = 0; i < ARRAY_SIZE(fp4_smmu_spis); i++) {
@@ -656,6 +721,40 @@ static DeviceState *fp4_create_dma_devices(MachineState *machine,
 
     fp4_create_gpu(machine, gic);
 
+    dev = qdev_new(TYPE_SM7225_ICP);
+    object_property_add_child(OBJECT(machine), "icp", OBJECT(dev));
+    object_property_set_link(OBJECT(dev), "dma", OBJECT(icp_stream),
+                             &error_abort);
+    sysbus_realize_and_unref(SYS_BUS_DEVICE(dev), &error_fatal);
+    sysbus_mmio_map(SYS_BUS_DEVICE(dev), 0, FP4_ICP_BASE);
+    sysbus_connect_irq(SYS_BUS_DEVICE(dev), 0,
+                       qdev_get_gpio_in(gic, FP4_ICP_SPI));
+
+    dev = qdev_new(TYPE_SM7225_CDM);
+    object_property_add_child(OBJECT(machine), "cdm", OBJECT(dev));
+    object_property_set_link(OBJECT(dev), "dma", OBJECT(cdm_stream),
+                             &error_abort);
+    sysbus_realize_and_unref(SYS_BUS_DEVICE(dev), &error_fatal);
+    sysbus_mmio_map(SYS_BUS_DEVICE(dev), 0, FP4_CDM_BASE);
+    sysbus_connect_irq(SYS_BUS_DEVICE(dev), 0,
+                       qdev_get_gpio_in(gic, FP4_CDM_SPI));
+
+    for (int i = 0; i < ARRAY_SIZE(fp4_ife); i++) {
+        dev = qdev_new(TYPE_SM7225_IFE);
+        object_property_add_child(OBJECT(machine), "ife[*]", OBJECT(dev));
+        object_property_set_link(OBJECT(dev), "dma", OBJECT(ife_stream),
+                                 &error_abort);
+        sysbus_realize_and_unref(SYS_BUS_DEVICE(dev), &error_fatal);
+        sysbus_mmio_map(SYS_BUS_DEVICE(dev), 0, fp4_ife[i].addr);
+        sysbus_mmio_map(SYS_BUS_DEVICE(dev), 1,
+                        fp4_ife[i].addr + SM7225_IFE_SIZE);
+        sysbus_connect_irq(SYS_BUS_DEVICE(dev), 0,
+                           qdev_get_gpio_in(gic, fp4_ife[i].spi));
+        sysbus_connect_irq(SYS_BUS_DEVICE(dev), 1,
+                           qdev_get_gpio_in(gic, fp4_ife[i].decoder_spi));
+    }
+
+    dev = ufs;
     object_property_add_child(OBJECT(machine), "ufs", OBJECT(dev));
     object_property_set_link(OBJECT(dev), "dma", OBJECT(stream),
                              &error_abort);
@@ -775,7 +874,11 @@ static void fp4_init(MachineState *machine)
 {
     DeviceState *cpus[FP4_NUM_CPUS], *gic, *pmic, *ufs, *uart, *tlmm, *other;
     DeviceState *sdhci, *ipcc, *dev;
+    DeviceState *cci[ARRAY_SIZE(fp4_cci)];
 
+    if (use_m4()) {
+        cpu_hw_init();
+    }
     if (machine->ram_size > FP4_RAM_MAX) {
         error_report("RAM size above the maximum of 8 GiB");
         exit(1);
@@ -794,11 +897,18 @@ static void fp4_init(MachineState *machine)
 
     dev = DEVICE(i2c_slave_new(TYPE_HX83112A_TOUCH, FP4_TOUCH_ADDRESS));
     object_property_add_child(OBJECT(machine), "touch", OBJECT(dev));
-    i2c_slave_realize_and_unref(I2C_SLAVE(dev), fp4_touch_bus(machine),
+    i2c_slave_realize_and_unref(I2C_SLAVE(dev), fp4_i2c_bus(machine, "i2c8"),
                                 &error_fatal);
     qdev_connect_gpio_out(dev, 0, qdev_get_gpio_in(tlmm, FP4_TOUCH_IRQ_GPIO));
     qdev_connect_gpio_out(tlmm, FP4_TOUCH_RESET_GPIO,
                           qdev_get_gpio_in(dev, 0));
+
+    dev = DEVICE(i2c_slave_new(TYPE_ST21NFC, FP4_NFC_ADDRESS));
+    object_property_add_child(OBJECT(machine), "nfc", OBJECT(dev));
+    i2c_slave_realize_and_unref(I2C_SLAVE(dev), fp4_i2c_bus(machine, "i2c0"),
+                                &error_fatal);
+    qdev_connect_gpio_out(dev, 0, qdev_get_gpio_in(tlmm, FP4_NFC_IRQ_GPIO));
+    qdev_connect_gpio_out(tlmm, FP4_NFC_RESET_GPIO, qdev_get_gpio_in(dev, 0));
 
     uart = qdev_new(TYPE_QCOM_GENI_UART);
     object_property_add_child(OBJECT(machine), "uart9", OBJECT(uart));
@@ -830,6 +940,25 @@ static void fp4_init(MachineState *machine)
         sysbus_mmio_map(SYS_BUS_DEVICE(dev), 0, fp4_camera[i].addr);
         sysbus_connect_irq(SYS_BUS_DEVICE(dev), 0,
                            qdev_get_gpio_in(gic, fp4_camera[i].spi));
+    }
+
+    /* The power of the cameras */
+    for (int i = 0; i < 2; i++) {
+        i2c_slave_create_simple(fp4_i2c_bus(machine, "i2c10"), TYPE_PM8008,
+                                FP4_CAMERA_POWER_ADDRESS + i);
+    }
+    for (int i = 0; i < ARRAY_SIZE(fp4_cci); i++) {
+        cci[i] = sysbus_create_simple(TYPE_QCOM_CCI, fp4_cci[i].addr,
+                                      qdev_get_gpio_in(gic, fp4_cci[i].spi));
+    }
+    for (int i = 0; i < ARRAY_SIZE(fp4_camera_chips); i++) {
+        BusState *bus = qdev_get_child_bus(cci[fp4_camera_chips[i].cci],
+                                           fp4_camera_chips[i].bus);
+        I2CSlave *chip = i2c_slave_new(TYPE_CAMERA_CHIP,
+                                       fp4_camera_chips[i].addr);
+
+        qdev_prop_set_uint16(DEVICE(chip), "id", fp4_camera_chips[i].id);
+        i2c_slave_realize_and_unref(chip, I2C_BUS(bus), &error_fatal);
     }
 
     ipcc = sysbus_create_simple(TYPE_QCOM_IPCC, FP4_IPCC_BASE, NULL);

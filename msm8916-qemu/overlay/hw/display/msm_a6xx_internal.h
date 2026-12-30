@@ -174,6 +174,7 @@ typedef struct A6xxFormat {
 #define A6XX_FMT_NV12           0x8e    /* Y; U and V */
 #define A6XX_FMT_YV12           0x90    /* Y; U; V */
 #define A6XX_FMT_Z24S8_RGBA8    0x91
+#define A6XX_FMT_NV12_4R        0x97    /* Y; U and V, also for rendering */
 #define A6XX_FMT_Z24S8          0xa0
 
 /* A picture in memory, or in GMEM where it has no tiles */
