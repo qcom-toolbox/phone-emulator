@@ -2,17 +2,22 @@
 
 Needs Tk 9, Pillow, pyobjc-framework-Cocoa and pyobjc-framework-Quartz.
 """
-import tkinter as tk
+import atexit, tkinter as tk
 
 import objc
-from AppKit import (NSApp, NSAttributedString, NSColor, NSFont,
-                    NSFontAttributeName, NSMakeRect,
+from AppKit import (NSAlternateKeyMask, NSApp, NSAttributedString, NSColor,
+                    NSControlKeyMask, NSCursor, NSEvent, NSFlagsChangedMask,
+                    NSFont, NSFontAttributeName, NSLeftMouseDraggedMask,
+                    NSMakeRect, NSMouseMovedMask, NSOtherMouseDraggedMask,
+                    NSRightMouseDraggedMask, NSScreen,
                     NSStringDrawingUsesLineFragmentOrigin, NSView,
                     NSWindowAbove)
 from Foundation import NSBundle, NSData
 from Quartz import (CALayer, CATextLayer, CATransaction,
+                    CGAssociateMouseAndMouseCursorPosition,
                     CGColorSpaceCreateWithName, CGDataProviderCreateWithCFData,
-                    CGImageCreate, kCGColorSpaceSRGB, kCGImageAlphaLast,
+                    CGImageCreate, CGWarpMouseCursorPosition,
+                    kCGColorSpaceSRGB, kCGImageAlphaLast,
                     kCGImageAlphaNone, kCGRenderingIntentDefault)
 
 SCALE = 2               # Pixels for each point on a Retina display
@@ -145,6 +150,9 @@ class Glass:
         self.window.setOpaque_(False)
         self.window.setBackgroundColor_(NSColor.clearColor())
         self.window.setHasShadow_(True)
+        self._captured = False
+        self._monitor = None
+        atexit.register(self.capture, False)
 
     def place(self, body, width, height, box, overlay=False):
         """A body of width x height points, and where its display is.
@@ -206,4 +214,51 @@ class Glass:
             self.back.setFrame_(NSMakeRect(x - 10, y - 7, w + 20, h + 14))
 
     def minimize(self):
+        self.capture(False)
         self.window.miniaturize_(None)
+
+    def capture(self, on, on_delta=None, on_release=None):
+        """Lock the pointer inside the phone screen and stream raw deltas"""
+        on = bool(on)
+        if on == self._captured:
+            return
+        if not on:
+            self._captured = False
+            if self._monitor is not None:
+                NSEvent.removeMonitor_(self._monitor)
+                self._monitor = None
+            CGAssociateMouseAndMouseCursorPosition(True)
+            NSCursor.unhide()
+            return
+        x0, y0, x1, y1 = self.box
+        wf = self.window.frame()
+        screens = NSScreen.screens()
+        top_h = screens[0].frame().size.height if screens else 0
+        gx = wf.origin.x + (x0 + x1) / 2
+        gy = top_h - (wf.origin.y + wf.size.height) + (y0 + y1) / 2
+        CGWarpMouseCursorPosition((gx, gy))
+        CGAssociateMouseAndMouseCursorPosition(False)
+        NSCursor.hide()
+        self._captured = True
+        mask = (NSMouseMovedMask | NSLeftMouseDraggedMask |
+                NSRightMouseDraggedMask | NSOtherMouseDraggedMask |
+                NSFlagsChangedMask)
+        release_mask = NSControlKeyMask | NSAlternateKeyMask
+
+        def handle(event):
+            if not self._captured:
+                return event
+            if event.type() == 12:      # NSEventTypeFlagsChanged
+                if (event.modifierFlags() & release_mask) == release_mask:
+                    self.capture(False)
+                    if on_release:
+                        on_release()
+                return event
+            dx, dy = event.deltaX(), event.deltaY()
+            if (dx or dy) and on_delta:
+                on_delta(dx, dy)
+            return event
+
+        self._monitor = (
+            NSEvent.addLocalMonitorForEventsMatchingMask_handler_(
+                mask, handle))

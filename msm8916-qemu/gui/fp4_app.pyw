@@ -83,6 +83,9 @@ class App(app.App):
         self.frame_img = (app.Image.open(FRAME_PATH).convert("RGBA")
                           if os.path.exists(FRAME_PATH) else None)
         self.input_mode = None
+        self.captured = False
+        self.hint_text = ""
+        self.hint_after = None
         self.mouse_pos = None
         self.mouse_fx = self.mouse_fy = 0.0
         self.mouse_t = 0.0
@@ -90,6 +93,7 @@ class App(app.App):
         self.hid_mods = 0
         self.hid_keys = []
         self._cursor = None
+        self._warping = False
         super().__init__(backend, mode)
         self.input_mode = tk.StringVar(self.root, "touch")
         # Bindings for Android mouse pointer (right/middle click, wheel) & kbd
@@ -106,7 +110,7 @@ class App(app.App):
         self.canvas.bind("<Leave>", self.hid_leave)
         self.root.bind("<KeyPress>", self.hid_key_down)
         self.root.bind("<KeyRelease>", self.hid_key_up)
-        self.root.bind("<FocusOut>", lambda e: self.hid_release_all())
+        self.root.bind("<FocusOut>", lambda e: self.uncapture())
 
     def face(self, d, k, box):
         d.rounded_rectangle(box(203, 12, 263, 17), 2.5 * k, "#050506",
@@ -237,14 +241,67 @@ class App(app.App):
     # (~4.20 screen px per raw count at base pointer_speed=0).
     MOUSE_GAIN = 4.2
 
+    def flash_hint(self, text, ms=2600):
+        if self.hint_after:
+            self.root.after_cancel(self.hint_after)
+            self.hint_after = None
+        self.hint_text = text
+        self.say()
+        if text and ms:
+            self.hint_after = self.root.after(
+                ms, lambda: self.flash_hint("", 0))
+
+    def capture_mouse(self):
+        if not self.is_hid() or self.captured:
+            return
+        self.captured = True
+        self.mouse_pos = None
+        self.mouse_fx = self.mouse_fy = 0.0
+        self.mouse_t = time.monotonic()
+        if self.glass:
+            self.glass.capture(
+                True,
+                on_delta=self.hid_raw_delta,
+                on_release=lambda: self.root.after(0, self.uncapture))
+            self.flash_hint(
+                "Mouse captured — press Control+Option to release")
+        else:
+            x0, y0, x1, y1 = self.box
+            self._set_cursor("none")
+            self.root.grab_set()
+            self._warp_center()
+            self.flash_hint("Mouse captured — press Ctrl+Alt to release")
+
+    def _warp_center(self):
+        x0, y0, x1, y1 = self.box
+        cx, cy = (x0 + x1) // 2, (y0 + y1) // 2
+        self._warping = True
+        self.mouse_pos = cx, cy
+        self.canvas.event_generate("<Motion>", warp=True, x=cx, y=cy)
+
+    def uncapture(self):
+        was = self.captured
+        self.captured = False
+        self.mouse_pos = None
+        self.mouse_fx = self.mouse_fy = 0.0
+        if self.glass:
+            self.glass.capture(False)
+        elif was:
+            try:
+                self.root.grab_release()
+            except tk.TclError:
+                pass
+        self._set_cursor("")
+        self.hid_release_all()
+        if was and self.is_hid():
+            self.flash_hint("Mouse released — click screen to capture again",
+                            2000)
+
     def choose_input(self, mode):
         if mode == "touch":
-            self.hid_release_all()
+            self.uncapture()
             self.input_mode.set("touch")
-            self.mouse_pos = None
-            self.mouse_fx = self.mouse_fy = 0.0
-            self.mouse_btn = 0
-            self._set_cursor("")
+            self.flash_hint("", 0)
             self.events.put({"hid_mode": False})
             return
         if not self.info or not self.info["running"] or self.info.get("mode"):
@@ -261,30 +318,27 @@ class App(app.App):
             self.input_mode.set("touch")
             self.complain(error)
 
+        def done():
+            self.input_mode.set("hid")
+            self.capture_mouse()
+
         self.work("Enabling mouse & keyboard…", enable, failed=failed,
-                  after=lambda: self.input_mode.set("hid"))
+                  after=done)
 
     def _set_cursor(self, name):
         if name != self._cursor:
             self._cursor = name
             self.canvas.config(cursor=name)
 
-    def hid_delta(self, e):
+    def hid_raw_delta(self, raw_x, raw_y):
+        if not self.is_hid() or not self.captured:
+            return
         now = time.monotonic()
-        if self.mouse_pos is None:
-            self.mouse_pos = e.x, e.y
-            self.mouse_fx = self.mouse_fy = 0.0
-            self.mouse_t = now
-            return 0, 0
-        lx, ly = self.mouse_pos
-        self.mouse_pos = e.x, e.y
         dt = max(now - self.mouse_t, 0.004)
         self.mouse_t = now
         x0, y0, x1, y1 = self.box
-        # Convert window points -> Android pixels -> raw HID counts (1:1 base)
-        rx = (e.x - lx) * self.PIXELS[0] / (max(x1 - x0, 1) * self.MOUSE_GAIN)
-        ry = (e.y - ly) * self.PIXELS[1] / (max(y1 - y0, 1) * self.MOUSE_GAIN)
-        # Dampen fast moves to counter Android's pointer velocity acceleration
+        rx = raw_x * self.PIXELS[0] / (max(x1 - x0, 1) * self.MOUSE_GAIN)
+        ry = raw_y * self.PIXELS[1] / (max(y1 - y0, 1) * self.MOUSE_GAIN)
         if dt < 0.2:
             speed = math.hypot(rx, ry) / dt
             if speed > 220:
@@ -296,22 +350,32 @@ class App(app.App):
         dx, dy = int(round(self.mouse_fx)), int(round(self.mouse_fy))
         self.mouse_fx -= dx
         self.mouse_fy -= dy
-        return dx, dy
-
-    def hid_motion(self, e):
-        if not self.is_hid():
-            return
-        dx, dy = self.hid_delta(e)
         if dx or dy:
             self.events.put({"mouse": [self.mouse_btn, dx, dy, 0, 0]})
 
+    def hid_motion(self, e):
+        if not self.is_hid() or not self.captured or self.glass:
+            return
+        if self._warping:
+            self._warping = False
+            self.mouse_pos = e.x, e.y
+            return
+        if self.mouse_pos is None:
+            self.mouse_pos = e.x, e.y
+            return
+        lx, ly = self.mouse_pos
+        self.hid_raw_delta(e.x - lx, e.y - ly)
+        self._warp_center()
+
     def hid_leave(self, e):
-        self.mouse_pos = None
-        self.mouse_fx = self.mouse_fy = 0.0
-        self._set_cursor("")
+        if not self.captured:
+            self.mouse_pos = None
+            self.mouse_fx = self.mouse_fy = 0.0
+            self._set_cursor("")
 
     def hid_wheel(self, e):
-        if not self.is_hid() or self.target(e) != "screen":
+        if not self.is_hid() or (not self.captured and
+                                 self.target(e) != "screen"):
             return
         step = e.delta if app.MAC else (1 if e.delta > 0 else -1)
         if step:
@@ -322,9 +386,14 @@ class App(app.App):
             self.events.put({"mouse": [self.mouse_btn, 0, 0, wh, 0]})
 
     def press(self, e):
-        if self.is_hid() and self.target(e) == "screen":
+        if self.is_hid():
+            if not self.captured:
+                if self.target(e) == "screen":
+                    self.capture_mouse()
+                    return
+                super().press(e)
+                return
             self.held = "hid-left"
-            self.mouse_pos = e.x, e.y
             self.mouse_btn |= 1
             self.events.put({"mouse": [self.mouse_btn, 0, 0, 0, 0]})
             return
@@ -349,18 +418,10 @@ class App(app.App):
         super().release(e)
 
     def hover(self, e):
-        what = self.target(e)
-        if self.is_hid() and what == "screen":
+        if self.captured:
             self.hid_motion(e)
-            if what != self.over:
-                self.over = what
-                self.buttons(what)
-                for name in app.TOOLS:
-                    self.canvas.itemconfig(name + "-back", fill=app.EDGE)
-            self._set_cursor("none")
             return
-        self.mouse_pos = None
-        self.mouse_fx = self.mouse_fy = 0.0
+        what = self.target(e)
         if what != self.over:
             self.over = what
             self.buttons(what)
@@ -372,8 +433,7 @@ class App(app.App):
                          "pointinghand" if app.MAC else "hand2")
 
     def right_press(self, e):
-        if self.is_hid() and self.target(e) == "screen":
-            self.mouse_pos = e.x, e.y
+        if self.is_hid() and self.captured:
             self.mouse_btn |= 2
             self.events.put({"mouse": [self.mouse_btn, 0, 0, 0, 0]})
             return
@@ -385,11 +445,10 @@ class App(app.App):
             self.events.put({"mouse": [self.mouse_btn, 0, 0, 0, 0]})
 
     def middle_press(self, e):
-        if self.is_hid() and self.target(e) == "screen":
-            self.mouse_pos = e.x, e.y
+        if self.is_hid() and self.captured:
             self.mouse_btn |= 4
             self.events.put({"mouse": [self.mouse_btn, 0, 0, 0, 0]})
-        elif not self.is_hid():
+        elif not self.captured:
             self.popup(e)
 
     def middle_release(self, e):
@@ -414,6 +473,11 @@ class App(app.App):
             bit = HID_MODS[sym]
             if not (self.hid_mods & bit):
                 self.hid_mods |= bit
+                # Ctrl+Alt / Control+Option releases pointer capture
+                if ((self.hid_mods & 0x11) and (self.hid_mods & 0x44) and
+                        self.captured):
+                    self.uncapture()
+                    return
                 self.hid_send_kbd()
             return
         code = HID_KEYS.get(sym)
@@ -449,7 +513,7 @@ class App(app.App):
         if not self.info or not self.info["running"] or self.busy:
             return
         if self.is_hid():
-            self.hid_release_all()
+            self.uncapture()
             self.input_mode.set("touch")
         label = (f"Restarting into {self.PLACES[mode]}…"
                  if mode in self.PLACES else "Restarting…")
@@ -458,18 +522,36 @@ class App(app.App):
 
     def start(self, mode):
         if self.is_hid():
+            self.uncapture()
             self.input_mode.set("touch")
         super().start(mode)
 
     def cut(self):
         if self.is_hid():
+            self.uncapture()
             self.input_mode.set("touch")
         super().cut()
+
+    def leave(self):
+        self.uncapture()
+        super().leave()
 
     def say(self):
         app.BOOT_SECS = (FAST_SECS if self.info and self.info["native"] else
                          SLOW_SECS)
         super().say()
+        if (self.hint_text and not self.busy and not self.dark and
+                self.info and self.info["running"] and
+                self.info.get("resumed")):
+            if self.glass:
+                self.glass.say(self.hint_text, max(round(19 * self.unit), 12))
+            else:
+                self.canvas.itemconfig(self.note, text=self.hint_text)
+                b = self.canvas.bbox(self.note)
+                if b:
+                    self.canvas.coords(self.note_back, b[0] - 10, b[1] - 7,
+                                       b[2] + 10, b[3] + 7)
+                    self.canvas.itemconfig(self.note_back, state="normal")
 
     def choose(self, way):
         """How the phone's processor is emulated; the phone starts with it"""
