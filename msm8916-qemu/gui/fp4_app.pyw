@@ -83,6 +83,7 @@ class App(app.App):
         self.frame_img = (app.Image.open(FRAME_PATH).convert("RGBA")
                           if os.path.exists(FRAME_PATH) else None)
         self.input_mode = None
+        self.hid_active = False
         self.captured = False
         self.hint_text = ""
         self.hint_after = None
@@ -235,7 +236,12 @@ class App(app.App):
         return super().target(e)
 
     def is_hid(self):
-        return self.input_mode is not None and self.input_mode.get() == "hid"
+        return self.hid_active
+
+    def set_input_mode(self, mode):
+        self.hid_active = mode == "hid"
+        if self.input_mode is not None:
+            self.input_mode.set(mode)
 
     # Android 15 scales HID relative mouse counts by Fairphone 4's 420 dpi
     # (~4.20 screen px per raw count at base pointer_speed=0).
@@ -262,7 +268,7 @@ class App(app.App):
             self.glass.capture(
                 True,
                 on_delta=self.hid_raw_delta,
-                on_release=lambda: self.root.after(0, self.uncapture))
+                on_release=lambda: self.calls.put(self.uncapture))
             self.flash_hint(
                 "Mouse captured — press Control+Option to release")
         else:
@@ -300,12 +306,12 @@ class App(app.App):
     def choose_input(self, mode):
         if mode == "touch":
             self.uncapture()
-            self.input_mode.set("touch")
+            self.set_input_mode("touch")
             self.flash_hint("", 0)
             self.events.put({"hid_mode": False})
             return
         if not self.info or not self.info["running"] or self.info.get("mode"):
-            self.input_mode.set("touch")
+            self.set_input_mode("touch")
             messagebox.showinfo(
                 app.TITLE, "Mouse & keyboard works once Android is running.",
                 parent=self.root)
@@ -315,11 +321,11 @@ class App(app.App):
             self.backend.post("/input", [{"hid_mode": True}], 15)
 
         def failed(error):
-            self.input_mode.set("touch")
+            self.set_input_mode("touch")
             self.complain(error)
 
         def done():
-            self.input_mode.set("hid")
+            self.set_input_mode("hid")
             self.capture_mouse()
 
         self.work("Enabling mouse & keyboard…", enable, failed=failed,
@@ -514,7 +520,7 @@ class App(app.App):
             return
         if self.is_hid():
             self.uncapture()
-            self.input_mode.set("touch")
+            self.set_input_mode("touch")
         label = (f"Restarting into {self.PLACES[mode]}…"
                  if mode in self.PLACES else "Restarting…")
         self.work(label, lambda: self.backend.post(
@@ -523,13 +529,13 @@ class App(app.App):
     def start(self, mode):
         if self.is_hid():
             self.uncapture()
-            self.input_mode.set("touch")
+            self.set_input_mode("touch")
         super().start(mode)
 
     def cut(self):
         if self.is_hid():
             self.uncapture()
-            self.input_mode.set("touch")
+            self.set_input_mode("touch")
         super().cut()
 
     def leave(self):

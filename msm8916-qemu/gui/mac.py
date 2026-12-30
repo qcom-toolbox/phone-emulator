@@ -151,6 +151,7 @@ class Glass:
         self.window.setBackgroundColor_(NSColor.clearColor())
         self.window.setHasShadow_(True)
         self._captured = False
+        self._hidden = False
         self._monitor = None
         atexit.register(self.capture, False)
 
@@ -220,15 +221,17 @@ class Glass:
     def capture(self, on, on_delta=None, on_release=None):
         """Lock the pointer inside the phone screen and stream raw deltas"""
         on = bool(on)
-        if on == self._captured:
-            return
         if not on:
             self._captured = False
             if self._monitor is not None:
                 NSEvent.removeMonitor_(self._monitor)
                 self._monitor = None
-            CGAssociateMouseAndMouseCursorPosition(True)
-            NSCursor.unhide()
+            if self._hidden:
+                self._hidden = False
+                CGAssociateMouseAndMouseCursorPosition(True)
+                NSCursor.unhide()
+            return
+        if self._captured:
             return
         x0, y0, x1, y1 = self.box
         wf = self.window.frame()
@@ -239,6 +242,7 @@ class Glass:
         CGWarpMouseCursorPosition((gx, gy))
         CGAssociateMouseAndMouseCursorPosition(False)
         NSCursor.hide()
+        self._hidden = True
         self._captured = True
         mask = (NSMouseMovedMask | NSLeftMouseDraggedMask |
                 NSRightMouseDraggedMask | NSOtherMouseDraggedMask |
@@ -250,7 +254,11 @@ class Glass:
                 return event
             if event.type() == 12:      # NSEventTypeFlagsChanged
                 if (event.modifierFlags() & release_mask) == release_mask:
-                    self.capture(False)
+                    self._captured = False
+                    if self._hidden:
+                        self._hidden = False
+                        CGAssociateMouseAndMouseCursorPosition(True)
+                        NSCursor.unhide()
                     if on_release:
                         on_release()
                 return event
