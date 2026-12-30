@@ -577,6 +577,8 @@ class Handler(BaseHTTPRequestHandler):
                 "computer": m.link.on, "usb": m.link.mode,
                 "client": bool(m.link.client), "ports": m.link.ports,
                 "usb_problem": m.link.problem,
+                "native": getattr(m, "native", False),
+                "can_native": getattr(m, "can_native", False),
                 "seconds": time.time() - m.since if on else 0}).encode())
         elif path == "/saved":
             try:

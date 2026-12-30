@@ -35,15 +35,29 @@ ${QEMU:+export QEMU="$QEMU"}
 exec "$python" "$here/$script" "\$@"
 P
 chmod +x "$app/Contents/MacOS/$id"
-PYTHONDONTWRITEBYTECODE=1 "$python" - "$here" "$app/Contents/Resources/phone.icns" <<'P'
-import importlib.machinery, importlib.util, sys
+PYTHONDONTWRITEBYTECODE=1 "$python" - "$here" "$app/Contents/Resources/phone.icns" "${3:-redmi2}" <<'P'
+import importlib.machinery, importlib.util, os, sys
+from PIL import Image, ImageDraw
 sys.path.insert(0, sys.argv[1])
-loader = importlib.machinery.SourceFileLoader("app", sys.argv[1] +
-                                              "/phone_app.pyw")
-app = importlib.util.module_from_spec(
-    importlib.util.spec_from_loader("app", loader))
-loader.exec_module(app)
-app.draw_icon(1024).save(sys.argv[2])
+if sys.argv[3] == "fp4" and os.path.exists(sys.argv[1] + "/fp4_frame.png"):
+    frame = Image.open(sys.argv[1] + "/fp4_frame.png").convert("RGBA")
+    icon = Image.new("RGBA", (1024, 1024), (0, 0, 0, 0))
+    scale = 920 / frame.height
+    nw, nh = round(frame.width * scale), 920
+    ox, oy = (1024 - nw) // 2, (1024 - nh) // 2
+    d = ImageDraw.Draw(icon)
+    d.rounded_rectangle((ox + round(nw * 0.04), oy + round(nh * 0.03),
+                         ox + round(nw * 0.96), oy + round(nh * 0.97)),
+                        round(nw * 0.1), "#121518")
+    icon.alpha_composite(frame.resize((nw, nh), Image.LANCZOS), (ox, oy))
+    icon.save(sys.argv[2])
+else:
+    loader = importlib.machinery.SourceFileLoader("app", sys.argv[1] +
+                                                  "/phone_app.pyw")
+    app = importlib.util.module_from_spec(
+        importlib.util.spec_from_loader("app", loader))
+    loader.exec_module(app)
+    app.draw_icon(1024).save(sys.argv[2])
 P
 touch "$app"
 echo "$app"

@@ -86,7 +86,7 @@ class Tools:
             except OSError:
                 pass
 
-    def terminal(self, ports):
+    def terminal(self, ports, name="Redmi 2"):
         """A command window in which adb and fastboot mean this phone"""
         serial = f"127.0.0.1:{ports['adb']}"
         network = f"tcp:127.0.0.1:{ports['fastboot']}"
@@ -97,17 +97,18 @@ class Tools:
                 [env.get("PATH", ""), os.path.dirname(self.adb)])
             # A string: cmd has its own idea of quotes
             subprocess.Popen(
-                'cmd.exe /k "title Redmi 2 & doskey fastboot='
+                f'cmd.exe /k "title {name} & doskey fastboot='
                 f'fastboot.exe -s {network} $* & echo adb and fastboot reach '
-                'the emulated Redmi 2 here. & echo Try: adb shell"', env=env,
+                f'the emulated {name} here. & echo Try: adb shell"', env=env,
                 cwd=home, creationflags=subprocess.CREATE_NEW_CONSOLE)
             return
-        with tempfile.NamedTemporaryFile("w", prefix="redmi2-", suffix=".sh",
+        prefix = name.lower().replace(" ", "") + "-"
+        with tempfile.NamedTemporaryFile("w", prefix=prefix, suffix=".sh",
                                          delete=False) as f:
             f.write(f"rm -f '{f.name}'\n[ -f ~/.bashrc ] && . ~/.bashrc\n"
                     f"export ANDROID_SERIAL={serial}\n"
                     f'fastboot() {{ command fastboot -s {network} "$@"; }}\n'
-                    "echo 'adb and fastboot reach the emulated Redmi 2 here. "
+                    f"echo 'adb and fastboot reach the emulated {name} here. "
                     "Try: adb shell'\n")
         if MAC:                     # Terminal opens files of this kind
             start = f.name[:-3] + ".command"
@@ -152,18 +153,20 @@ class Connection:
         self.head("Commands")
         ports = app.info["ports"]
         self.command(f"adb connect 127.0.0.1:{ports['adb']}")
+        self.command(f"adb -s 127.0.0.1:{ports['adb']} shell")
         self.command(f"fastboot -s tcp:127.0.0.1:{ports['fastboot']} "
                      "getvar product")
+        self.command(f"fastboot -s tcp:127.0.0.1:{ports['fastboot']} reboot")
         self.label("The app connects adb by itself. Fastboot lists no phones "
                    "on the network under “fastboot devices”: always "
                    "give it the address, or use the command window.")
         self.shell = self.button(win, "Open a command window", self.open)
         self.place(self.shell, pady=(6, 0))
-        self.head("Restart into")
+        self.head("Boot / Restart into")
         row = self.place(tk.Frame(win, bg=self.BACK))
         self.restarts = []
         for i, (mode, name) in enumerate(app.PLACES.items()):
-            b = self.button(row, name, lambda m=mode: app.restart(m))
+            b = self.button(row, name, lambda m=mode: self.boot(m))
             b.grid(row=0, column=i, sticky="ew", padx=2)
             row.columnconfigure(i, weight=1)
             self.restarts.append(b)
@@ -202,10 +205,23 @@ class Connection:
         entry.config(state="readonly")
         entry.pack(side="left", fill="x", expand=True, ipady=4)
 
+        btn = self.button(row, "Copy", None)
+
         def copy():
             self.win.clipboard_clear()
             self.win.clipboard_append(text)
-        self.button(row, "Copy", copy).pack(side="left", padx=(6, 0))
+            self.win.update()
+            btn.config(text="Copied")
+            self.win.after(1200, lambda: btn.winfo_exists() and
+                           btn.config(text="Copy"))
+        btn.config(command=copy)
+        btn.pack(side="left", padx=(6, 0))
+
+    def boot(self, mode):
+        if self.app.info and self.app.info["running"]:
+            self.app.restart(mode)
+        else:
+            self.app.start(mode)
 
     def switch(self):
         on = self.computer.get()
@@ -214,7 +230,8 @@ class Connection:
 
     def open(self):
         try:
-            self.app.tools.terminal(self.app.info["ports"])
+            self.app.tools.terminal(self.app.info["ports"],
+                                    getattr(self.app, "TITLE", "Redmi 2"))
         except OSError as e:
             self.app.complain(e)
 
@@ -238,10 +255,13 @@ class Connection:
             text = "●  ADB is ready." + (
                 " Adb is connected." if tools.ready() else "")
         elif usb == "other":
-            text = ("●  Connected, but USB debugging is off. On the phone: "
-                    "Settings, About phone, tap “MIUI version” seven "
-                    "times. Then Additional settings, Developer options, USB "
-                    "debugging.")
+            steps = ("Settings, About phone, tap “Build number” seven "
+                     "times. Then System, Developer options, USB debugging."
+                     if "Fairphone" in getattr(self.app, "TITLE", "") else
+                     "Settings, About phone, tap “MIUI version” seven "
+                     "times. Then Additional settings, Developer options, "
+                     "USB debugging.")
+            text = f"●  Connected, but USB debugging is off. On the phone: {steps}"
         else:
             text = ("The phone does not answer on USB yet. While it starts "
                     "that is normal.")
@@ -250,7 +270,8 @@ class Connection:
         self.status.config(text=text)
         self.shell.config(state="normal" if tools.adb else "disabled")
         for b in self.restarts:
-            b.config(state="normal" if on else "disabled")
+            b.config(state="normal" if info and not self.app.busy
+                     else "disabled")
 
     def close(self):
         self.app.connection = None

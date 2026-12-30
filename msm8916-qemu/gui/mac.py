@@ -146,11 +146,27 @@ class Glass:
         self.window.setBackgroundColor_(NSColor.clearColor())
         self.window.setHasShadow_(True)
 
-    def place(self, body, width, height, box):
-        """A body of width x height points, and where its display is"""
+    def place(self, body, width, height, box, overlay=False):
+        """A body of width x height points, and where its display is.
+
+        With overlay=True, body (a real phone frame with a see-through screen
+        cutout) sits above the screen so its corners and notch mask the display.
+        """
         x0, y0, x1, y1 = box
         self.pane.setFrame_(self.window.contentView().frame())
         with still():
+            if overlay:
+                self.screen.setZPosition_(0)
+                self.body.setZPosition_(1)
+                self.buttons.setZPosition_(2)
+                self.back.setZPosition_(3)
+                self.text.setZPosition_(4)
+            else:
+                self.buttons.setZPosition_(0)
+                self.body.setZPosition_(1)
+                self.screen.setZPosition_(2)
+                self.back.setZPosition_(3)
+                self.text.setZPosition_(4)
             self.body.setFrame_(NSMakeRect(0, 0, width, height))
             self.body.setContents_(picture(body))
             self.screen.setFrame_(NSMakeRect(x0, y0, x1 - x0, y1 - y0))

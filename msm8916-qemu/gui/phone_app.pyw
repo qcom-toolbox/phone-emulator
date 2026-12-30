@@ -845,9 +845,10 @@ class App:
         if MAC:
             self.canvas.bind("<Control-ButtonPress-1>", self.popup)
         for name, key in (("Escape", "ac_back"), ("Home", "ac_home")):
-            root.bind(f"<KeyPress-{name}>", lambda e, k=key: self.key(k, True))
+            root.bind(f"<KeyPress-{name}>",
+                      lambda e, k=key: self.on_nav_key(k, True))
             root.bind(f"<KeyRelease-{name}>",
-                      lambda e, k=key: self.key(k, False))
+                      lambda e, k=key: self.on_nav_key(k, False))
         root.protocol("WM_DELETE_WINDOW", self.close)
         self.resize()
         self.frameless()
@@ -1140,6 +1141,9 @@ class App:
                 self.show_controls()
             else:
                 self.popup(e)
+
+    def on_nav_key(self, name, down):
+        self.key(name, down)
 
     def key(self, name, down):
         if self.pressed.get(name, False) != down:       # Windows repeats keys
@@ -1503,6 +1507,20 @@ class App:
                 if "x" not in kept or "down" in kept:
                     break
                 event, kept = kept, None
+            while "mouse" in event and event["mouse"][3:] == [0, 0]:
+                try:
+                    kept = self.events.get_nowait()
+                except queue.Empty:
+                    break
+                if ("mouse" not in kept or
+                        kept["mouse"][0] != event["mouse"][0] or
+                        kept["mouse"][3:] != [0, 0]):
+                    break
+                event = {"mouse": [
+                    event["mouse"][0],
+                    event["mouse"][1] + kept["mouse"][1],
+                    event["mouse"][2] + kept["mouse"][2], 0, 0]}
+                kept = None
             what = event.get("key", "finger")
             if event.get("down") is False:
                 time.sleep(max(since.get(what, 0) + SHORTEST -
