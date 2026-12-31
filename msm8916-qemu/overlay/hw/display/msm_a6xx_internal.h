@@ -9,6 +9,7 @@
 
 #include "hw/display/msm_tiles.h"
 #include "hw/display/msm_a6xx.h"
+#include "msm_a6xx_metal.h"
 #include "qemu/bitops.h"
 #include "qemu/units.h"
 
@@ -249,6 +250,7 @@ struct MsmA6xxGfx {
     uint8_t scratch[A6XX_PAGE_SIZE];
     uint8_t gmem[A6XX_GMEM_SIZE];
     A6xxExec exec;
+    struct MsmA6xxMetal *metal;
 };
 
 static inline uint64_t a6xx_addr(uint32_t lo, uint32_t hi)
@@ -362,6 +364,7 @@ void a6xx_resolve(MsmA6xxGfx *g);
 const A6xxShader *a6xx_shader_get(MsmA6xxGfx *g, unsigned stage, uint64_t addr,
                                   uint32_t count, bool merged);
 void a6xx_shader_run(A6xxExec *x, const A6xxShader *sh);
+void a6xx_shader_run_preamble(A6xxExec *x, const A6xxShader *sh);
 void a6xx_shader_cleanup(MsmA6xxGfx *g);
 /* Registers from outside; floats are in single precision */
 const A6xxVec *a6xx_reg_get(A6xxExec *x, unsigned num, bool half, bool is_float,

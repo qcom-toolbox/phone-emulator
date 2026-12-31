@@ -271,6 +271,9 @@ typedef struct Raster {
     int py[A6XX_LANES];
     bool cover[A6XX_LANES];
     float zs[A6XX_LANES];
+
+    GArray *metal_tris;
+    GArray *metal_vars;
 } Raster;
 
 static uint32_t a6xx_ctx(const MsmA6xxGfx *g, uint32_t reg)
@@ -970,6 +973,25 @@ static void draw_triangle(Raster *r, const Vertex *v0, const Vertex *v1,
         x->var[1][i] = x->var[2][i] = 0;
     }
 
+    if (r->metal_tris) {
+        A6xxMetalTri tr = {
+            .x = { v0->x, v1->x, v2->x },
+            .y = { v0->y, v1->y, v2->y },
+            .z = { v0->z, v1->z, v2->z },
+            .iw = { v0->iw, v1->iw, v2->iw },
+            .z_offset = r->z_offset,
+            .back = r->back ? 1u : 0u,
+            .var_off = r->metal_vars->len,
+        };
+        g_array_append_val(r->metal_tris, tr);
+        if (r->num_var > 0) {
+            g_array_append_vals(r->metal_vars, x->var[0], r->num_var);
+            g_array_append_vals(r->metal_vars, x->var[1], r->num_var);
+            g_array_append_vals(r->metal_vars, x->var[2], r->num_var);
+        }
+        return;
+    }
+
     e[0] = edge(fx[0], fy[0], fx[1], fy[1]);
     e[1] = edge(fx[1], fy[1], fx[2], fy[2]);
     e[2] = edge(fx[2], fy[2], fx[0], fy[0]);
@@ -1360,6 +1382,11 @@ static bool can_average(const A6xxSurface *s)
 
 void a6xx_resolve(MsmA6xxGfx *g)
 {
+    if (a6xx_metal_resolve(g)) {
+        return;
+    }
+    a6xx_metal_sync_all(g);
+    a6xx_metal_mark_cpu_gmem(g, false, false);
     uint32_t op = a6xx_ctx(g, RB_RESOLVE_OPERATION);
     uint32_t info = a6xx_ctx(g, RB_RESOLVE_INFO);
     uint32_t tl = a6xx_ctx(g, RB_RESOLVE_TL), br = a6xx_ctx(g, RB_RESOLVE_BR);
@@ -1469,6 +1496,11 @@ static void blit_texel(MsmA6xxGfx *g, const A6xxSurface *s, int x, int y,
 /* Copies a rectangle in memory, or fills one */
 void a6xx_blit(MsmA6xxGfx *g)
 {
+    if (a6xx_metal_blit(g)) {
+        return;
+    }
+    a6xx_metal_sync_all(g);
+    a6xx_metal_mark_cpu_gmem(g, false, true);
     uint32_t cntl = a6xx_ctx(g, GRAS_A2D_BLT_CNTL);
     uint32_t to_info = a6xx_ctx(g, RB_A2D_DEST_INFO);
     uint32_t from_info = a6xx_ctx(g, TPL1_A2D_SRC_INFO);
@@ -1962,10 +1994,15 @@ static void draw(MsmA6xxGfx *g, const Draw *d)
         x->consts = g->consts[A6XX_FS];
         x->stage = A6XX_FS;
         x->prepared = prepared;
-        for (unsigned sample = 0; sample < r->samples; sample++) {
-            if (!set_sample(r, sample)) {
-                continue;
-            }
+        bool use_metal = a6xx_metal_enabled(g) &&
+                         CNTL_BUFFERS(a6xx_ctx(g, RB_CNTL)) != BUFFERS_IN_MEMORY;
+        bool drew_metal = false;
+        if (use_metal) {
+            uint32_t rb_cntl = a6xx_ctx(g, RB_CNTL);
+            r->metal_tris = g_array_new(FALSE, FALSE, sizeof(A6xxMetalTri));
+            r->metal_vars = g_array_new(FALSE, FALSE, sizeof(float));
+            r->sample = 0;
+            r->shift_x = r->shift_y = 0;
             for (uint32_t i = 0; i < d->count;) {
                 uint32_t end = i;
 
@@ -1975,6 +2012,67 @@ static void draw(MsmA6xxGfx *g, const Draw *d)
                 draw_primitives(r, extract32(d->initiator, 0, 6), v,
                                 order + i, end - i);
                 i = end + 1;
+            }
+            if (r->metal_tris->len == 0) {
+                drew_metal = true;
+            } else {
+                a6xx_shader_run_preamble(x, r->fs);
+                A6xxMetalDraw md = {
+                    .fs = r->fs,
+                    .num_var = r->num_var,
+                    .x0 = r->x0, .y0 = r->y0, .x1 = r->x1, .y1 = r->y1,
+                    .offset_x = r->offset_x, .offset_y = r->offset_y,
+                    .bin_w = BIN_WIDTH(rb_cntl), .bin_h = BIN_HEIGHT(rb_cntl),
+                    .gmem = true,
+                    .samples = r->samples,
+                    .num_targets = r->num_targets,
+                    .dual_color = r->dual_color,
+                    .depth = &r->depth,
+                    .stencil = &r->stencil,
+                    .depth_control = r->depth_control,
+                    .stencil_control = r->stencil_control,
+                };
+                for (unsigned ti = 0; ti < r->num_targets; ti++) {
+                    md.target[ti] = (A6xxMetalTarget){
+                        .s = &r->target[ti].s,
+                        .control = r->target[ti].control,
+                        .blend = r->target[ti].blend,
+                        .regid = r->target[ti].regid,
+                        .half = r->target[ti].half,
+                    };
+                }
+                memcpy(md.blend_color, r->blend_color, sizeof(md.blend_color));
+                drew_metal = a6xx_metal_draw(
+                    g, &md,
+                    (const A6xxMetalTri *)r->metal_tris->data,
+                    r->metal_tris->len,
+                    (const float *)r->metal_vars->data,
+                    r->metal_vars->len);
+            }
+            g_array_free(r->metal_tris, TRUE);
+            g_array_free(r->metal_vars, TRUE);
+            r->metal_tris = NULL;
+            r->metal_vars = NULL;
+        }
+        if (!drew_metal) {
+            if (a6xx_metal_enabled(g)) {
+                a6xx_metal_sync_all(g);
+                a6xx_metal_mark_cpu_gmem(g, !use_metal, false);
+            }
+            for (unsigned sample = 0; sample < r->samples; sample++) {
+                if (!set_sample(r, sample)) {
+                    continue;
+                }
+                for (uint32_t i = 0; i < d->count;) {
+                    uint32_t end = i;
+
+                    while (end < d->count && order[end] != UINT32_MAX) {
+                        end++;
+                    }
+                    draw_primitives(r, extract32(d->initiator, 0, 6), v,
+                                    order + i, end - i);
+                    i = end + 1;
+                }
             }
         }
         prepared = x->prepared;

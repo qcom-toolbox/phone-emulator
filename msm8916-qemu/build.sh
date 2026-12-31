@@ -124,8 +124,29 @@ device hw/char MSM_UARTDM "'msm_uartdm.c'"
 device hw/char QCOM_GENI_UART "'qcom_geni_uart.c'"
 device hw/display MSM_MDSS "'msm_mdss.c', 'msm_dsi_panel.c'"
 device hw/display MSM_A3XX "'msm_a3xx.c', 'msm_a3xx_draw.c', 'msm_a3xx_shader.c', 'msm_a3xx_texture.c'"
-device hw/display MSM_A6XX "'msm_a6xx.c', 'msm_a6xx_gmu.c', 'msm_a6xx_draw.c',
-    'msm_a6xx_shader.c', 'msm_a6xx_surface.c', 'msm_a6xx_texture.c'"
+add hw/display/Kconfig 'config MSM_A6XX$' '
+config MSM_A6XX
+    bool
+    select LIVE_PROPERTY'
+add hw/display/meson.build "CONFIG_MSM_A6XX'" "
+if host_os == 'darwin'
+  a6xx_metal_dep = dependency('appleframeworks', modules: ['Metal', 'Foundation'], required: false)
+else
+  a6xx_metal_dep = disabler()
+endif
+if a6xx_metal_dep.found()
+  system_ss.add(when: 'CONFIG_MSM_A6XX', if_true: [
+    files('msm_a6xx.c', 'msm_a6xx_gmu.c', 'msm_a6xx_draw.c',
+          'msm_a6xx_shader.c', 'msm_a6xx_surface.c', 'msm_a6xx_texture.c',
+          'msm_a6xx_metal.m'),
+    a6xx_metal_dep,
+    declare_dependency(compile_args: ['-DCONFIG_MSM_A6XX_METAL']),
+  ])
+else
+  system_ss.add(when: 'CONFIG_MSM_A6XX', if_true: files(
+    'msm_a6xx.c', 'msm_a6xx_gmu.c', 'msm_a6xx_draw.c',
+    'msm_a6xx_shader.c', 'msm_a6xx_surface.c', 'msm_a6xx_texture.c'))
+endif"
 device hw/dma QCOM_BAM "'qcom_bam.c'"
 device hw/i2c MSM_QUP_I2C "'msm_qup_i2c.c'" I2C
 device hw/i2c QCOM_CCI "'qcom_cci.c'" I2C

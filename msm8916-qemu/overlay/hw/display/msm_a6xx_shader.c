@@ -1642,3 +1642,48 @@ void a6xx_shader_run(A6xxExec *x, const A6xxShader *sh)
     }
     qemu_log_mask(LOG_GUEST_ERROR, "%s: shader does not end\n", TYPE_MSM_A6XX);
 }
+
+/* Runs only a shader's SHPS..SHPE preamble (1 lane) to populate consts[] */
+void a6xx_shader_run_preamble(A6xxExec *x, const A6xxShader *sh)
+{
+    if (!sh || !sh->count || x->prepared ||
+        sh->instr[0].cat != 0 || sh->instr[0].opc != OPC_SHPS) {
+        return;
+    }
+    uint32_t pc = 1;
+    x->n = 4;
+    x->masked = false;
+    x->merged = sh->merged;
+    for (unsigned steps = 0; steps < MAX_STEPS && pc < sh->count; steps++) {
+        const A6xxInstr *in = &sh->instr[pc];
+        switch (in->cat) {
+        case 0:
+            if (in->opc == OPC_SHPE || in->opc == OPC_END) {
+                x->prepared = true;
+                return;
+            }
+            if (in->opc == OPC_JUMP) {
+                pc += in->target;
+                continue;
+            }
+            if (in->opc == OPC_BR || in->opc == OPC_PREDT ||
+                in->opc == OPC_PREDF || in->opc == OPC_BKT ||
+                in->opc == OPC_GETONE || in->opc == OPC_GETLAST) {
+                bool jumps[A6XX_LANES];
+                run_jump(x, in, jumps);
+                pc += jumps[0] ? in->target : 1;
+                continue;
+            }
+            break;
+        case 1: run_cat1(x, in); break;
+        case 2: run_cat2(x, in); break;
+        case 3: run_cat3(x, in); break;
+        case 4: run_cat4(x, in); break;
+        case 5: run_cat5(x, in); break;
+        case 6: run_cat6(x, in); break;
+        default: break;
+        }
+        pc++;
+    }
+    x->prepared = true;
+}

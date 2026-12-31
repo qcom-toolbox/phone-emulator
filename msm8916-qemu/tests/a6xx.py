@@ -31,6 +31,7 @@ with tempfile.TemporaryDirectory() as tmp:
     # Nothing here calls the few functions of QEMU that are missing
     missing = "-Wl,-undefined,dynamic_lookup" if sys.platform == "darwin" else \
         "-Wl,--unresolved-symbols=ignore-all"
-    subprocess.check_call([compiler, *flags, f"-I{SOURCES}", str(HERE / "a6xx.c"),
+    subprocess.check_call([compiler, *flags, "-UCONFIG_MSM_A6XX_METAL",
+                           f"-I{SOURCES}", str(HERE / "a6xx.c"),
                            "-o", f"{tmp}/a6xx", missing, *libs], cwd=entry["directory"])
     sys.exit(subprocess.call([f"{tmp}/a6xx"]))

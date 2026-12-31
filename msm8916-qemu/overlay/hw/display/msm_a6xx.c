@@ -272,6 +272,14 @@ uint8_t *a6xx_map(MsmA6xxGfx *g, uint64_t addr, bool write)
 
 void a6xx_unmap_all(MsmA6xxGfx *g)
 {
+    bool had_bql = bql_locked();
+    if (had_bql) {
+        bql_unlock();
+    }
+    a6xx_metal_invalidate_textures(g);
+    if (had_bql) {
+        bql_lock();
+    }
     for (unsigned i = 0; i < A6XX_NUM_PAGES; i++) {
         A6xxPage *page = &g->page[i];
 
@@ -606,6 +614,12 @@ static A6xxNext a6xx_command(MsmA6xxState *s, A6xxCp *cp, uint8_t opcode,
         }
         break;
     case CP_WAIT_REG_MEM:
+        if (COND_POLL(p[0]) == POLL_MEMORY &&
+            a6xx_metal_needs_flush_for_addr(g, a6xx_addr(p[1], p[2]))) {
+            bql_unlock();
+            a6xx_metal_flush(g);
+            bql_lock();
+        }
         while (!a6xx_compare(COND_FUNCTION(p[0]),
                              a6xx_poll(s, p[0], p + 1) & p[4], p[3])) {
             if (!a6xx_pause(s, cp, true)) {
@@ -614,6 +628,11 @@ static A6xxNext a6xx_command(MsmA6xxState *s, A6xxCp *cp, uint8_t opcode,
         }
         break;
     case CP_WAIT_MEM_GTE:
+        if (a6xx_metal_needs_flush_for_addr(g, a6xx_addr(p[1], p[2]))) {
+            bql_unlock();
+            a6xx_metal_flush(g);
+            bql_lock();
+        }
         while (a6xx_read32(g, a6xx_addr(p[1], p[2])) < p[3]) {
             if (!a6xx_pause(s, cp, true)) {
                 return NEXT_STOP;
@@ -621,6 +640,12 @@ static A6xxNext a6xx_command(MsmA6xxState *s, A6xxCp *cp, uint8_t opcode,
         }
         break;
     case CP_COND_WRITE5:
+        if (COND_POLL(p[0]) == POLL_MEMORY &&
+            a6xx_metal_needs_flush_for_addr(g, a6xx_addr(p[1], p[2]))) {
+            bql_unlock();
+            a6xx_metal_flush(g);
+            bql_lock();
+        }
         if (a6xx_compare(COND_FUNCTION(p[0]),
                          a6xx_poll(s, p[0], p + 1) & p[4], p[3])) {
             for (uint32_t i = 7; i < n; i++) {
@@ -633,6 +658,12 @@ static A6xxNext a6xx_command(MsmA6xxState *s, A6xxCp *cp, uint8_t opcode,
         }
         break;
     case CP_COND_EXEC:
+        if (a6xx_metal_needs_flush_for_addr(g, a6xx_addr(p[0], p[1])) ||
+            a6xx_metal_needs_flush_for_addr(g, a6xx_addr(p[2], p[3]))) {
+            bql_unlock();
+            a6xx_metal_flush(g);
+            bql_lock();
+        }
         if (!a6xx_read32(g, a6xx_addr(p[0], p[1])) ||
             a6xx_read32(g, a6xx_addr(p[2], p[3])) >= p[4]) {
             *skip = p[5];
@@ -718,7 +749,14 @@ static A6xxNext a6xx_command(MsmA6xxState *s, A6xxCp *cp, uint8_t opcode,
         }
         /* With an address the event reports that all work before is done */
         if (n >= 4) {
-            a6xx_write32(g, a6xx_addr(p[1], p[2]), p[3]);
+            uint64_t ev_addr = a6xx_addr(p[1], p[2]);
+            if (cp->depth == 0 || (p[0] & EVENT_WRITE_INTERRUPT) ||
+                !a6xx_metal_defer_write32(g, ev_addr, p[3])) {
+                bql_unlock();
+                a6xx_metal_flush(g);
+                bql_lock();
+                a6xx_write32(g, ev_addr, p[3]);
+            }
         }
         if (p[0] & EVENT_WRITE_INTERRUPT) {
             a6xx_unmap_all(g);
@@ -1103,6 +1141,7 @@ static void a6xx_realize(DeviceState *dev, Error **errp)
     address_space_init(&s->gmu_as, s->gmu_dma_mr, TYPE_MSM_A6XX "-gmu");
     s->gfx->as = &s->dma_as;
     s->gfx->regs = s->regs;
+    a6xx_metal_init(s->gfx);
     s->stopping = false;
     s->vmstate_change =
         qemu_add_vm_change_state_handler(a6xx_vm_state_change, s);
@@ -1119,6 +1158,7 @@ static void a6xx_unrealize(DeviceState *dev)
     qemu_cond_signal(&s->cond);
     bql_unlock();
     qemu_thread_join(&s->thread);
+    a6xx_metal_destroy(s->gfx);
     bql_lock();
     address_space_destroy(&s->dma_as);
     address_space_destroy(&s->gmu_as);
