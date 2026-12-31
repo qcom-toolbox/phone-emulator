@@ -95,6 +95,10 @@ class Phone:
                    "server=on,wait=off"]
         if volume_down:
             command += ["-global", "qcom-pmic-arb.volume-down=on"]
+        if not any("qcom-wcn3990.netdev" in str(a) or "id=wifi0" in str(a)
+                   for a in more):
+            command += ["-netdev", "user,id=wifi0",
+                        "-global", "qcom-wcn3990.netdev=wifi0"]
         for lun in range(LUNS):
             command += ["-drive", f"if=none,id=lun{lun},format=raw,file="
                         f"{folder}/lun{lun}.img,discard=unmap,"

@@ -38,7 +38,7 @@ command -v brew >/dev/null || die "Homebrew is required: https://brew.sh"
 
 # 1. Check required Homebrew packages
 formulas=()
-for f in git ninja pkg-config glib pixman dtc aarch64-elf-gcc python@3.13 python-tk@3.13; do
+for f in git ninja pkg-config glib pixman dtc libslirp aarch64-elf-gcc python@3.13 python-tk@3.13; do
     brew list --formula "$f" >/dev/null 2>&1 || formulas+=("$f")
 done
 need_tools=0

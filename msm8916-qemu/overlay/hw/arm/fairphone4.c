@@ -52,7 +52,10 @@
 #include "hw/intc/arm_gicv3.h"
 #include "hw/misc/msm_ce.h"
 #include "hw/misc/msm_smmu.h"
+#include "hw/misc/qcom_ipa.h"
 #include "hw/misc/qcom_ipcc.h"
+#include "hw/misc/qcom_modem.h"
+#include "hw/net/qcom_wcn3990.h"
 #include "hw/misc/qcom_pdc.h"
 #include "hw/misc/qcom_pka.h"
 #include "hw/misc/qcom_pmic_arb.h"
@@ -160,6 +163,14 @@
 #define FP4_DISPLAY_STREAM  0x800
 #define FP4_IPCC_BASE       0x00400000
 #define FP4_IPCC_SPI        228
+#define FP4_IPA_GSI_BASE    0x01e04000
+#define FP4_IPA_REG_BASE    0x01e40000
+#define FP4_IPA_STREAM      0x440
+#define FP4_IPA_SPI         0x137
+#define FP4_IPA_GSI_SPI     0x1b0
+#define FP4_WLAN_BASE       0x18800000
+#define FP4_WLAN_STREAM     0x20
+#define FP4_WLAN_CE_SPI     0x19e       /* 12 Copy Engine IRQs: 0x19e..0x1a9 */
 #define FP4_COMMAND_DB_BASE 0x80860000
 #define FP4_IMEM_BASE       0x14680000
 #define FP4_IMEM_SIZE       0x2e000
@@ -678,13 +689,16 @@ static I2CBus *fp4_i2c_bus(MachineState *machine, const char *name)
  * Protected memory (RPMB): -global qcom-ufs.rpmb=<id>, or it is new each time
  */
 static DeviceState *fp4_create_dma_devices(MachineState *machine,
-                                           DeviceState *gic, DeviceState *pmic)
+                                           DeviceState *gic, DeviceState *pmic,
+                                           MemoryRegion **wlan_stream_out,
+                                           MemoryRegion **ipa_stream_out)
 {
     DeviceState *smmu = qdev_new(TYPE_MSM_SMMU);
     DeviceState *ufs = qdev_new(TYPE_QCOM_UFS), *dev = ufs;
     SysBusDevice *sbd = SYS_BUS_DEVICE(dev);
     MemoryRegion *stream, *usb_stream, *qup0_stream, *qup1_stream;
     MemoryRegion *display_stream, *icp_stream, *cdm_stream, *ife_stream;
+    MemoryRegion *wlan_stream, *ipa_stream;
     int bank = 0;
     g_autofree char *serial = NULL;
 
@@ -708,6 +722,16 @@ static DeviceState *fp4_create_dma_devices(MachineState *machine,
                                      FP4_CDM_STREAM);
     ife_stream = msm_smmu_add_stream(MSM_SMMU(smmu), "fp4.ife-dma",
                                      FP4_IFE_STREAM);
+    wlan_stream = msm_smmu_add_stream(MSM_SMMU(smmu), "fp4.wlan-dma",
+                                      FP4_WLAN_STREAM);
+    ipa_stream = msm_smmu_add_stream(MSM_SMMU(smmu), "fp4.ipa-dma",
+                                     FP4_IPA_STREAM);
+    if (wlan_stream_out) {
+        *wlan_stream_out = wlan_stream;
+    }
+    if (ipa_stream_out) {
+        *ipa_stream_out = ipa_stream;
+    }
     sysbus_realize_and_unref(SYS_BUS_DEVICE(smmu), &error_fatal);
     sysbus_mmio_map(SYS_BUS_DEVICE(smmu), 0, FP4_SMMU_BASE);
     for (int i = 0; i < ARRAY_SIZE(fp4_smmu_spis); i++) {
@@ -875,6 +899,7 @@ static void fp4_init(MachineState *machine)
     DeviceState *cpus[FP4_NUM_CPUS], *gic, *pmic, *ufs, *uart, *tlmm, *other;
     DeviceState *sdhci, *ipcc, *dev;
     DeviceState *cci[ARRAY_SIZE(fp4_cci)];
+    MemoryRegion *wlan_stream = NULL, *ipa_stream = NULL;
 
     if (use_m4()) {
         cpu_hw_init();
@@ -887,7 +912,8 @@ static void fp4_init(MachineState *machine)
     gic = fp4_create_gic(machine, cpus);
     fp4_create_qtimer(machine, gic);
     pmic = fp4_create_power(machine, gic);
-    ufs = fp4_create_dma_devices(machine, gic, pmic);
+    ufs = fp4_create_dma_devices(machine, gic, pmic, &wlan_stream,
+                                 &ipa_stream);
     fp4_create_crypto(machine, gic);
     sysbus_create_simple(TYPE_SM6350_GCC, FP4_GCC_BASE, NULL);
     tlmm = sysbus_create_simple(TYPE_SM6350_TLMM, FP4_TLMM_BASE,
@@ -965,6 +991,18 @@ static void fp4_init(MachineState *machine)
     sysbus_connect_irq(SYS_BUS_DEVICE(ipcc), QCOM_IPCC_APPS,
                        qdev_get_gpio_in(gic, FP4_IPCC_SPI));
 
+    dev = qdev_new(TYPE_QCOM_IPA);
+    object_property_add_child(OBJECT(machine), "ipa", OBJECT(dev));
+    object_property_set_link(OBJECT(dev), "dma", OBJECT(ipa_stream),
+                             &error_abort);
+    sysbus_realize_and_unref(SYS_BUS_DEVICE(dev), &error_fatal);
+    sysbus_mmio_map(SYS_BUS_DEVICE(dev), 0, FP4_IPA_GSI_BASE);
+    sysbus_mmio_map(SYS_BUS_DEVICE(dev), 1, FP4_IPA_REG_BASE);
+    sysbus_connect_irq(SYS_BUS_DEVICE(dev), 0,
+                       qdev_get_gpio_in(gic, FP4_IPA_SPI));
+    sysbus_connect_irq(SYS_BUS_DEVICE(dev), 1,
+                       qdev_get_gpio_in(gic, FP4_IPA_GSI_SPI));
+
     other = qdev_new(TYPE_SM7225_OTHER);
     object_property_add_child(OBJECT(machine), "other", OBJECT(other));
     qdev_prop_set_uint64(other, "ram-size", machine->ram_size);
@@ -977,6 +1015,7 @@ static void fp4_init(MachineState *machine)
     }
     if (machine->firmware && machine->smp.cpus == FP4_NUM_ALL_CPUS) {
         DeviceState *aop = fp4_create_aop(machine);
+        DeviceState *modem = qdev_new(TYPE_QCOM_MODEM);
 
         qdev_connect_gpio_out_named(other, "aop-start", 0,
                                     qdev_get_gpio_in_named(aop, "start", 0));
@@ -984,6 +1023,29 @@ static void fp4_init(MachineState *machine)
                                     qdev_get_gpio_in(aop, FP4_AOP_MEMORY_IRQ));
         sysbus_connect_irq(SYS_BUS_DEVICE(ipcc), QCOM_IPCC_AOP,
                            qdev_get_gpio_in(aop, FP4_AOP_IPCC_IRQ));
+
+        object_property_add_child(OBJECT(machine), "modem", OBJECT(modem));
+        object_property_set_link(OBJECT(modem), "ipcc", OBJECT(ipcc),
+                                 &error_abort);
+        sysbus_realize_and_unref(SYS_BUS_DEVICE(modem), &error_fatal);
+        qdev_connect_gpio_out_named(other, "modem-start", 0,
+                                    qdev_get_gpio_in_named(modem, "start", 0));
+        sysbus_connect_irq(SYS_BUS_DEVICE(ipcc), QCOM_IPCC_MPSS,
+                           qdev_get_gpio_in_named(modem, "ipcc", 0));
+
+        dev = qdev_new(TYPE_QCOM_WCN3990);
+        object_property_add_child(OBJECT(machine), "wlan", OBJECT(dev));
+        object_property_set_link(OBJECT(dev), "modem", OBJECT(modem),
+                                 &error_abort);
+        object_property_set_link(OBJECT(dev), "dma", OBJECT(wlan_stream),
+                                 &error_abort);
+        qemu_configure_nic_device(dev, true, NULL);
+        sysbus_realize_and_unref(SYS_BUS_DEVICE(dev), &error_fatal);
+        sysbus_mmio_map(SYS_BUS_DEVICE(dev), 0, FP4_WLAN_BASE);
+        for (int i = 0; i < WCN3990_NUM_CE; i++) {
+            sysbus_connect_irq(SYS_BUS_DEVICE(dev), i,
+                               qdev_get_gpio_in(gic, FP4_WLAN_CE_SPI + i));
+        }
     }
 
     for (int i = 0; i < ARRAY_SIZE(fp4_internal_ram); i++) {

@@ -51,7 +51,7 @@ complete() {
         command -v "$c" >/dev/null || return 1
     done
     command -v aarch64-linux-gnu-gcc >/dev/null || command -v aarch64-elf-gcc >/dev/null || return 1
-    pkg-config --exists glib-2.0 gmodule-export-2.0 pixman-1 zlib || return 1
+    pkg-config --exists glib-2.0 gmodule-export-2.0 pixman-1 zlib slirp || return 1
     python3 -c 'import sys, tkinter
 from PIL import ImageTk
 sys.exit(sys.version_info < (3, 9))' 2>/dev/null
@@ -68,22 +68,22 @@ root_cmd() {
 if ! complete; then
     if command -v pacman-conf >/dev/null; then
         install=(pacman -S --needed)
-        list=(base-devel git ninja glib2-devel pixman zlib dtc aarch64-linux-gnu-gcc
+        list=(base-devel git ninja glib2-devel pixman zlib dtc libslirp aarch64-linux-gnu-gcc
               python tk python-pillow android-tools)
     elif command -v dnf >/dev/null; then
         install=(dnf install)
         list=(git gcc make ninja-build pkgconf-pkg-config glib2-devel pixman-devel
-              zlib-devel libfdt-devel gcc-aarch64-linux-gnu python3 python3-tkinter
+              zlib-devel libfdt-devel libslirp-devel gcc-aarch64-linux-gnu python3 python3-tkinter
               python3-pillow python3-pillow-tk android-tools)
     elif command -v zypper >/dev/null; then
         install=(zypper install)
         list=(git gcc make ninja pkgconf-pkg-config glib2-devel libpixman-1-0-devel
-              zlib-devel libfdt-devel cross-aarch64-gcc13 python3 python3-tk
+              zlib-devel libfdt-devel libslirp-devel cross-aarch64-gcc13 python3 python3-tk
               python3-Pillow python3-Pillow-tk android-tools)
     elif command -v apt-get >/dev/null; then
         install=(apt-get install)
         list=(git gcc make ninja-build pkg-config libglib2.0-dev libpixman-1-dev
-              zlib1g-dev libfdt-dev gcc-aarch64-linux-gnu python3 python3-venv
+              zlib1g-dev libfdt-dev libslirp-dev gcc-aarch64-linux-gnu python3 python3-venv
               python3-tk python3-pil python3-pil.imagetk adb fastboot)
     else
         die "Unknown package manager. Install: git, gcc, make, ninja, pkg-config,

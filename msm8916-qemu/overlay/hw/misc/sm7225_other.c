@@ -99,13 +99,8 @@ static const OtherRule other_rules[] = {
     { 0x01f63040, BIT(0), UINT32_MAX },
     { 0x04080408, BIT(0), UINT32_MAX },
     /*
-     * Network accelerator (IPA): first and last word of the memory for its two
-     * sequencers. TrustZone puts the parts of their program there that say so.
+     * Network accelerator (IPA): handled by qcom_ipa.c at 0x01e00000..0x01e84000.
      */
-    { 0x01e42570, 0x81000, UINT32_MAX },
-    { 0x01e42574, 0x8107c, UINT32_MAX },
-    { 0x01e42578, 0x81080, UINT32_MAX },
-    { 0x01e4257c, 0x812ac, UINT32_MAX },
     /* Power of the neural network unit: on, unless bit 0 turns it off */
     { 0x09981004, BIT(31), UINT32_MAX, .unless = BIT(0) },
     /* Which cores the chip has: TrustZone only starts these */
@@ -711,6 +706,8 @@ static void memory_clock_write(Sm7225OtherState *s, uint32_t addr, uint32_t val)
 
 /* XBL's security part clears this to let the always-on processor run */
 #define AOP_RESET           0x0c2f002c
+/* TrustZone polls this right after starting the modem's first program */
+#define MODEM_BOOT_STATUS   0x04080408
 
 /*
  * The cores. TrustZone starts the others like the hardware would: it says
@@ -756,6 +753,9 @@ static uint64_t other_read(void *opaque, hwaddr addr, unsigned size)
         val = pimem_end(s);
     } else if (!memory_phy_read(s, addr & ~3, &val)) {
         val = other_word(s, addr & ~3);
+    }
+    if ((addr & ~3) == MODEM_BOOT_STATUS) {
+        qemu_irq_pulse(s->modem_start);
     }
     val = extract32(val, (addr & 3) * 8, size * 8);
 
@@ -960,6 +960,7 @@ static void other_init(Object *obj)
                           SM7225_OTHER_SIZE);
     sysbus_init_mmio(SYS_BUS_DEVICE(obj), &s->iomem);
     qdev_init_gpio_out_named(DEVICE(obj), &s->aop_start, "aop-start", 1);
+    qdev_init_gpio_out_named(DEVICE(obj), &s->modem_start, "modem-start", 1);
     qdev_init_gpio_out_named(DEVICE(obj), &s->memory_done, "memory-done", 1);
     qdev_init_gpio_out_named(DEVICE(obj), s->core_on, "core-on",
                              SM7225_NUM_CORES);

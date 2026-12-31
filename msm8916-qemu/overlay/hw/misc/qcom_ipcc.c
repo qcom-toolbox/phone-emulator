@@ -54,6 +54,39 @@ static void ipcc_update_irq(QcomIpccState *s, unsigned receiver)
     qemu_set_irq(s->irq[receiver], ipcc_first(s, receiver) != IPCC_NONE);
 }
 
+void qcom_ipcc_enable(QcomIpccState *s, unsigned receiver, unsigned sender,
+                      uint32_t mask)
+{
+    if (receiver < QCOM_IPCC_NUM_CLIENTS && sender < QCOM_IPCC_NUM_CLIENTS) {
+        s->enabled[ipcc_index(receiver, sender)] |= mask;
+        ipcc_update_irq(s, receiver);
+    }
+}
+
+void qcom_ipcc_send(QcomIpccState *s, unsigned sender, unsigned receiver,
+                    unsigned signal)
+{
+    if (sender < QCOM_IPCC_NUM_CLIENTS && receiver < QCOM_IPCC_NUM_CLIENTS &&
+        signal < 32) {
+        s->pending[ipcc_index(receiver, sender)] |= BIT(signal);
+        ipcc_update_irq(s, receiver);
+    }
+}
+
+uint32_t qcom_ipcc_take(QcomIpccState *s, unsigned receiver, unsigned sender)
+{
+    uint32_t bits = 0;
+
+    if (receiver < QCOM_IPCC_NUM_CLIENTS && sender < QCOM_IPCC_NUM_CLIENTS) {
+        unsigned n = ipcc_index(receiver, sender);
+
+        bits = s->pending[n];
+        s->pending[n] = 0;
+        ipcc_update_irq(s, receiver);
+    }
+    return bits;
+}
+
 static uint64_t ipcc_read(void *opaque, hwaddr addr, unsigned size)
 {
     QcomIpccState *s = opaque;

@@ -95,6 +95,9 @@ config FAIRPHONE4
     select QCOM_GENI_I2C
     select QCOM_GENI_UART
     select QCOM_IPCC
+    select QCOM_IPA
+    select QCOM_MODEM
+    select QCOM_WCN3990
     select QCOM_PDC
     select QCOM_PMIC_ARB
     select QCOM_RPMH
@@ -144,6 +147,9 @@ device hw/gpio SM6350_TLMM "'sm6350_tlmm.c'"
 device hw/gpio MSM8916_TLMM "'msm8916_tlmm.c'"
 device hw/misc QCOM_PDC "'qcom_pdc.c'"
 device hw/misc QCOM_IPCC "'qcom_ipcc.c'"
+device hw/misc QCOM_IPA "'qcom_ipa.c'"
+device hw/misc QCOM_MODEM "'qcom_modem.c'"
+device hw/net QCOM_WCN3990 "'qcom_wcn3990.c'"
 device hw/misc QCOM_PKA "'qcom_pka.c'"
 device hw/misc QCOM_PMIC_ARB "'qcom_pmic_arb.c'"
 device hw/misc QCOM_RPMH "'qcom_rpmh.c'"
