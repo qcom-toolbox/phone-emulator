@@ -59,6 +59,7 @@ struct QcomPmicArbState {
     int32_t volume_down;
     int32_t power;
     uint32_t rtc_offset;    /* Of the clock, to the time since the start */
+    bool ps_hold_reset;     /* Next reset comes from PS_HOLD, keep PON spares */
 };
 
 #endif

@@ -106,6 +106,14 @@
 #define   PS_HOLD_HARD_ALL              8
 #define POWER_ON_PS_HOLD_ENABLE     0x5b
 #define   PS_HOLD_ENABLE                BIT(7)
+/*
+ * Reset-backed spare registers (DVDD/XVDD/SOFT RB_SPARE, 0x8c..0x8f) in the
+ * primary PMIC's PON peripheral: Linux and ABL store the reboot reason here
+ * (e.g. bootloader/recovery) before dropping PS_HOLD, and UEFI reads it back
+ * on the next boot.
+ */
+#define POWER_ON_RB_SPARE_BASE      0x8c
+#define POWER_ON_RB_SPARE_SIZE      4
 
 /*
  * Others that XBL looks for by type and by subtype, of which it needs a driver
@@ -721,6 +729,14 @@ static void arb_live_changed(Object *obj, const LiveProperty *prop)
 static void arb_reset_hold(Object *obj, ResetType type)
 {
     QcomPmicArbState *s = QCOM_PMIC_ARB(obj);
+    uint8_t rb_spare[POWER_ON_RB_SPARE_SIZE] = { 0 };
+
+    if (s->ps_hold_reset) {
+        memcpy(rb_spare,
+               &s->regs[PMIC_POWER_ON << 8 | POWER_ON_RB_SPARE_BASE],
+               sizeof(rb_spare));
+        s->ps_hold_reset = false;
+    }
 
     memset(s->write_channel, 0, sizeof(s->write_channel));
     memset(s->read_channel, 0, sizeof(s->read_channel));
@@ -733,6 +749,8 @@ static void arb_reset_hold(Object *obj, ResetType type)
     }
     memset(s->irq_enable, 0, sizeof(s->irq_enable));
     memset(s->regs, 0, sizeof(s->regs));
+    memcpy(&s->regs[PMIC_POWER_ON << 8 | POWER_ON_RB_SPARE_BASE],
+           rb_spare, sizeof(rb_spare));
     memset(s->sequences, 0, sizeof(s->sequences));
     memset(s->map, 0, sizeof(s->map));
     for (int i = 0; i < ARRAY_SIZE(pmic_subtypes); i++) {
@@ -834,6 +852,7 @@ static void ps_hold_write(void *opaque, hwaddr addr, uint64_t val,
     if (regs[POWER_ON_PS_HOLD_ENABLE] & PS_HOLD_ENABLE &&
         (type == PS_HOLD_WARM || type == PS_HOLD_HARD ||
          type == PS_HOLD_HARD_ALL)) {
+        s->ps_hold_reset = true;
         qemu_system_reset_request(SHUTDOWN_CAUSE_GUEST_RESET);
     } else {
         qemu_system_shutdown_request(SHUTDOWN_CAUSE_GUEST_SHUTDOWN);
