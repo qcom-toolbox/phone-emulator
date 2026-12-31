@@ -17,15 +17,18 @@ from PIL import Image, ImageDraw, ImageTk
 
 from connection import Connection, Tools
 
-WINDOWS = sys.platform == "win32"
+WINDOWS, MAC = sys.platform == "win32", sys.platform == "darwin"
 if not WINDOWS:
     import linux
+if MAC:
+    import mac
 
 TITLE = "Xiaomi Redmi 2"
-FONT = "Segoe UI" if WINDOWS else "Sans"
+FONT = "Segoe UI" if WINDOWS else "Helvetica Neue" if MAC else "Sans"
 HERE = os.path.dirname(os.path.abspath(__file__))
 DISK = "~/msm8916-qemu/work/phone.qcow2"
-CLEAR = "#010203"           # This colour is see-through
+# This colour is see-through
+CLEAR = "systemTransparent" if MAC else "#010203"
 BODY, EDGE, METAL, RED = "#17181a", "#34373b", "#4a4e53", "#e5432f"
 # In thousandths of the phone's height: 134 x 67.2 mm, display 4.7 inches
 WIDTH, SCREEN = 501, (32, 104, 469, 881)
@@ -33,7 +36,8 @@ SIDE = {"volumeup": (190, 252), "volumedown": (254, 316), "power": (350, 416)}
 TOUCH = {"menu": 0, "ac_home": 1, "ac_back": 2}
 TOOLS = ["close", "minimize", "more", "controls"]
 SHORTEST = 0.15             # The slow phone misses a shorter touch
-BOOT_SECS, FIRST_SECS = 180, 900    # The first time Android prepares every app
+# The first time Android prepares every app
+BOOT_SECS, FIRST_SECS = 180, 480 if MAC else 900
 NEAR = 1000                 # Proximity with something before the sensor
 SIZES = {"Small": 0.6, "Medium": 0.78, "Large": 0.97}
 
@@ -53,6 +57,8 @@ def draw_icon(size):
 
 class Backend:
     """The program in WSL that runs the phone"""
+
+    program = "phone_gui.py"
 
     def __init__(self, port, distro, disk):
         self.port, self.distro, self.disk = port, distro, disk
@@ -164,7 +170,7 @@ class Backend:
             how = {"creationflags": subprocess.CREATE_NO_WINDOW}
         else:
             # In a session of its own: Ctrl+C is for the window, which saves
-            command = [sys.executable, os.path.join(HERE, "phone_gui.py"),
+            command = [sys.executable, os.path.join(HERE, self.program),
                        "--wait", "--port", str(self.port),
                        os.path.expanduser(self.disk)]
             how = {"start_new_session": True}
@@ -510,6 +516,8 @@ class Launcher:
         self.root = root = tk.Tk(className="redmi2")
         if not WINDOWS:             # There Tk frames everything in white
             root.option_add("*highlightThickness", 0)
+        if MAC:
+            mac.window(root, self.close)
         root.title(TITLE)
         root.configure(bg=self.BACK, padx=24, pady=20)
         root.resizable(False, False)
@@ -794,6 +802,8 @@ class Launcher:
 
 class App:
     PLACES = {"": "Android", "recovery": "Recovery", "fastboot": "Fastboot"}
+    PIXELS = 720, 1280
+    CLOSING = "Making a savepoint…"
 
     def __init__(self, backend, mode=""):
         self.backend, self.mode = backend, mode
@@ -803,6 +813,7 @@ class App:
         self.busy = ("Loading the savepoint…" if mode == "resume" else
                      "Starting…")
         self.pressed, self.controls = {}, None
+        self.over = None            # What the mouse is on
         self.connection, self.tools = None, Tools()
         self.dark = False           # The whole picture is black
         self.phones, self.name = [], None
@@ -810,10 +821,13 @@ class App:
         self.root = root = tk.Tk(className="redmi2")
         if not WINDOWS:             # There Tk frames everything in white
             root.option_add("*highlightThickness", 0)
+        if MAC:
+            mac.window(root, self.close)
         root.title(TITLE)
         self.icon = ImageTk.PhotoImage(draw_icon(64))
         root.iconphoto(True, self.icon)
         root.configure(bg=CLEAR)
+        self.glass = mac.Glass(root) if MAC else None
         if WINDOWS:
             root.attributes("-transparentcolor", CLEAR)
         self.frame = None           # Cuts the window's outline on Linux
@@ -828,10 +842,13 @@ class App:
         self.canvas.bind("<ButtonRelease-1>", self.release)
         self.canvas.bind("<Motion>", self.hover)
         self.canvas.bind("<Button-3>", self.popup)
+        if MAC:
+            self.canvas.bind("<Control-ButtonPress-1>", self.popup)
         for name, key in (("Escape", "ac_back"), ("Home", "ac_home")):
-            root.bind(f"<KeyPress-{name}>", lambda e, k=key: self.key(k, True))
+            root.bind(f"<KeyPress-{name}>",
+                      lambda e, k=key: self.on_nav_key(k, True))
             root.bind(f"<KeyRelease-{name}>",
-                      lambda e, k=key: self.key(k, False))
+                      lambda e, k=key: self.on_nav_key(k, False))
         root.protocol("WM_DELETE_WINDOW", self.close)
         self.resize()
         self.frameless()
@@ -844,6 +861,8 @@ class App:
 
     def frameless(self):
         """Take the title bar away, but stay in the taskbar"""
+        if MAC:                     # Glass did it
+            return
         if not WINDOWS:
             self.root.withdraw()
             self.root.update_idletasks()
@@ -870,7 +889,8 @@ class App:
         w = self.tool_x + self.tool + 2
         self.canvas.config(width=w, height=self.height)
         x = (self.root.winfo_screenwidth() - w) // 2
-        self.root.geometry(f"{w}x{self.height}+{x}+{round(area * 0.01)}")
+        self.root.geometry(f"{w}x{self.height}+{x}+"
+                           f"{round(area * (0.05 if MAC else 0.01))}")
         self.box = [round(v * u) for v in SCREEN]
         self.draw()
         if self.frame:
@@ -900,21 +920,20 @@ class App:
         def box(x0, y0, x1, y1):
             return [x0 * k, y0 * k, x1 * k, y1 * k]
         d.rounded_rectangle(box(5, 5, WIDTH - 5, 995), 38 * k, BODY)
-        d.rounded_rectangle(box(214, 45, 288, 53), 4 * k, "#050506", METAL,
-                            big)
-        d.ellipse(box(330, 40, 347, 57), "#08090b", "#303338", big)
-        d.ellipse(box(335, 45, 342, 52), "#27405e")
-        line = dict(fill=RED, width=round(3 * k), joint="curve")
-        for i, y in enumerate((912, 926, 940)):
-            d.line(box(87, y, 115, y), **line)
-        d.rounded_rectangle(box(237, 912, 265, 940), 5 * k, None, RED,
-                            round(3 * k))
-        d.line([v * k for v in (407, 911, 391, 926, 407, 941)], **line)
+        self.face(d, k, box)
+        if self.glass:
+            mask = Image.new("L", im.size)
+            ImageDraw.Draw(mask).rounded_rectangle(
+                (0, 0, im.width - 1, im.height - 1), 42 * k, 255)
+            im.putalpha(mask)
+            self.root.update_idletasks()
+            self.glass.place(im.resize((w * mac.SCALE, h * mac.SCALE),
+                                       Image.LANCZOS), w, h, self.box)
         im = im.resize((w, h), Image.LANCZOS)
         mask = Image.new("L", (w, h))
         ImageDraw.Draw(mask).rounded_rectangle((0, 0, w - 1, h - 1), 42 * u,
                                                255)
-        out = Image.new("RGB", (w, h), CLEAR)
+        out = Image.new("RGB", (w, h), None if MAC else CLEAR)
         out.paste(im, mask=mask.point(lambda v: 255 if v > 127 else 0))
         self.body = ImageTk.PhotoImage(out)
 
@@ -955,12 +974,69 @@ class App:
                     q = a + t / 2 + j * t * 0.2
                     c.create_oval(q - 2, b + t / 2 - 2, q + 2, b + t / 2 + 2,
                                   fill="white", width=0, tags=name)
+        self.buttons()
         self.show()
         self.say()
+
+    def face(self, d, k, box):
+        """What is on the front beside the display"""
+        d.rounded_rectangle(box(214, 45, 288, 53), 4 * k, "#050506", METAL, 4)
+        d.ellipse(box(330, 40, 347, 57), "#08090b", "#303338", 4)
+        d.ellipse(box(335, 45, 342, 52), "#27405e")
+        line = dict(fill=RED, width=round(3 * k), joint="curve")
+        for i, y in enumerate((912, 926, 940)):
+            d.line(box(87, y, 115, y), **line)
+        d.rounded_rectangle(box(237, 912, 265, 940), 5 * k, None, RED,
+                            round(3 * k))
+        d.line([v * k for v in (407, 911, 391, 926, 407, 941)], **line)
+
+    def buttons(self, over=None):
+        """What draw() puts beside the body, for macOS; over has the mouse"""
+        if not self.glass:
+            return
+        big, t = 4, self.tool
+        im = Image.new("RGBA", ((self.tool_x + t + 2) * big,
+                                self.height * big))
+        d = ImageDraw.Draw(im)
+        k, w = self.unit * big, round(WIDTH * self.unit) * big
+        for name, (y0, y1) in SIDE.items():
+            d.rounded_rectangle(
+                (w - 4 * k, y0 * k, w + 6 * k, y1 * k), 3 * k,
+                "#9aa0a7" if self.pressed.get(name) else METAL)
+        t *= big
+        for i, name in enumerate(TOOLS):
+            a, b = self.tool_x * big, i * (self.tool + 6) * big
+            d.rounded_rectangle(
+                (a, b, a + t, b + t), t * 0.2, EDGE if name != over else
+                "#c42b1c" if name == "close" else "#5a5f66")
+            m, q = t * 0.32, round(t * 0.05)
+            line = dict(fill="white", width=q)
+            if name == "close":
+                d.line((a + m, b + m, a + t - m, b + t - m), **line)
+                d.line((a + m, b + t - m, a + t - m, b + m), **line)
+            elif name == "minimize":
+                d.line((a + m, b + t / 2, a + t - m, b + t / 2), **line)
+            elif name == "controls":
+                for j, at in (-1, 0.62), (0, 0.38), (1, 0.55):
+                    y, x = b + t / 2 + j * t * 0.18, a + t * at
+                    d.line((a + t * 0.24, y, a + t * 0.76, y), **line)
+                    d.ellipse((x - 2 * q, y - 2 * q, x + 2 * q, y + 2 * q),
+                              "white")
+            else:
+                for j in (-1, 0, 1):
+                    x, y = a + t / 2 + j * t * 0.2, b + t / 2
+                    d.ellipse((x - 1.4 * q, y - 1.4 * q, x + 1.4 * q,
+                               y + 1.4 * q), "white")
+        self.glass.press(im.resize([v * mac.SCALE // big for v in im.size],
+                                   Image.LANCZOS))
 
     def show(self):
         """Put the last picture of the display on the canvas"""
         x0, y0, x1, y1 = self.box
+        if self.glass:
+            on = self.info and self.info["running"]
+            self.glass.show(self.image if on else None)
+            return
         if self.image and self.info and self.info["running"]:
             self.photo = ImageTk.PhotoImage(
                 self.image.resize((x1 - x0, y1 - y0), Image.BILINEAR,
@@ -992,6 +1068,9 @@ class App:
         elif self.dark:
             text = ("The display is off and ignores touches. Press the power "
                     "button on the right side.")
+        if self.glass:
+            self.glass.say(text, max(round(19 * self.unit), 12))
+            return
         c = self.canvas
         c.itemconfig(self.note, text=text)
         b = c.bbox(self.note) if text else None
@@ -1013,14 +1092,14 @@ class App:
                     return name
         if SCREEN[0] <= x < SCREEN[2] and SCREEN[1] <= y < SCREEN[3]:
             return "screen"
-        if y >= 888 and y < 970 and x < WIDTH:
+        if TOUCH and y >= 888 and y < 970 and x < WIDTH:
             return list(TOUCH)[min(max(int((x - 27) // 149), 0), 2)]
         return "body" if x < WIDTH else None
 
     def spot(self, e):
-        x0, y0, x1, y1 = self.box
-        return {"x": min(max((e.x - x0) * 720 // (x1 - x0), 0), 719),
-                "y": min(max((e.y - y0) * 1280 // (y1 - y0), 0), 1279)}
+        (x0, y0, x1, y1), (w, h) = self.box, self.PIXELS
+        return {"x": min(max((e.x - x0) * w // (x1 - x0), 0), w - 1),
+                "y": min(max((e.y - y0) * h // (y1 - y0), 0), h - 1)}
 
     def press(self, e):
         self.held = what = self.target(e)
@@ -1054,6 +1133,8 @@ class App:
             elif what == "minimize":
                 if WINDOWS:
                     ctypes.windll.user32.ShowWindow(self.hwnd, 6)
+                elif MAC:
+                    self.glass.minimize()
                 else:
                     self.root.iconify()
             elif what == "controls":
@@ -1061,20 +1142,27 @@ class App:
             else:
                 self.popup(e)
 
+    def on_nav_key(self, name, down):
+        self.key(name, down)
+
     def key(self, name, down):
         if self.pressed.get(name, False) != down:       # Windows repeats keys
             self.pressed[name] = down
             self.events.put({"key": name, "down": down})
         if name in SIDE:
             self.canvas.itemconfig(name, fill="#9aa0a7" if down else METAL)
+            self.buttons()
 
     def hover(self, e):
         what = self.target(e)
+        if what != self.over:
+            self.over = what
+            self.buttons(what)
         for name in TOOLS:
             self.canvas.itemconfig(
                 name + "-back", fill=EDGE if name != what else
                 "#c42b1c" if name == "close" else "#5a5f66")
-        self.canvas.config(cursor="" if what in ("body", None) else "hand2")
+        self.canvas.config(cursor="" if what in ("body", None) else "pointinghand" if MAC else "hand2")
 
     # Menu
 
@@ -1261,7 +1349,7 @@ class App:
                 pass
             self.leave()
             return
-        self.work("Making a savepoint…", save, self.leave, failed)
+        self.work(self.CLOSING, save, self.leave, failed)
 
     def leave(self):
         self.gone = True
@@ -1419,6 +1507,20 @@ class App:
                 if "x" not in kept or "down" in kept:
                     break
                 event, kept = kept, None
+            while "mouse" in event and event["mouse"][3:] == [0, 0]:
+                try:
+                    kept = self.events.get_nowait()
+                except queue.Empty:
+                    break
+                if ("mouse" not in kept or
+                        kept["mouse"][0] != event["mouse"][0] or
+                        kept["mouse"][3:] != [0, 0]):
+                    break
+                event = {"mouse": [
+                    event["mouse"][0],
+                    event["mouse"][1] + kept["mouse"][1],
+                    event["mouse"][2] + kept["mouse"][2], 0, 0]}
+                kept = None
             what = event.get("key", "finger")
             if event.get("down") is False:
                 time.sleep(max(since.get(what, 0) + SHORTEST -
@@ -1481,6 +1583,8 @@ def main():
     args = ap.parse_args()
     if not only_one(args.port):
         return
+    if MAC:
+        mac.prepare(TITLE)
     if WINDOWS:
         ctypes.windll.shcore.SetProcessDpiAwareness(1)
         # Its own button in the taskbar instead of Python's

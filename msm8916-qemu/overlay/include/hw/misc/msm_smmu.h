@@ -13,7 +13,7 @@
 #define TYPE_MSM_SMMU "msm-smmu"
 OBJECT_DECLARE_SIMPLE_TYPE(MsmSmmuState, MSM_SMMU)
 
-#define MSM_SMMU_MAX_STREAMS    8
+#define MSM_SMMU_MAX_STREAMS    16
 #define MSM_SMMU_MAX_BANKS      128
 
 /* What a device behind the SMMU sees as memory */

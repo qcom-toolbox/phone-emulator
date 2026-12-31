@@ -19,7 +19,7 @@ OBJECT_DECLARE_SIMPLE_TYPE(MsmMdssState, MSM_MDSS)
 
 #define MSM_MDSS_MMIO_SIZE      0xcb000
 #define MSM_MDSS_RSCC_SIZE      0x1000
-#define MSM_MDSS_MAX_LAYERS 4
+#define MSM_MDSS_MAX_LAYERS 8
 
 /* For property "chip" */
 enum {
@@ -30,7 +30,7 @@ enum {
 
 typedef struct MsmMdssChip MsmMdssChip;
 
-/* One hardware pipe as it was when the guest last hit "flush" */
+/* One picture of a hardware pipe as it was when the guest last hit "flush" */
 typedef struct MsmMdssLayer {
     uint32_t pipe;
     uint32_t stage;

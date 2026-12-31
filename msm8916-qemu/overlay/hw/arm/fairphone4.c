@@ -18,11 +18,14 @@
  *  - The boot ROM is a substitute that is loaded with "-bios".
  *  - Without it, the always-on processor does not run, and the machine leaves
  *    a made-up command database in memory for Linux. See qcom_rpmh.c.
- *  - Of the devices behind I2C, only the touch controller is there.
+ *  - Of the devices behind I2C, only the touch controller and the NFC chip
+ *    are there.
  */
 
 #include "qemu/osdep.h"
+#include "accel/tcg/cpu-hw.h"
 #include "qapi/error.h"
+#include "qapi/visitor.h"
 #include "qemu/error-report.h"
 #include "qemu/units.h"
 #include "hw/arm/boot.h"
@@ -37,20 +40,31 @@
 #include "hw/core/sysbus.h"
 #include "hw/cpu/cluster.h"
 #include "hw/display/msm_dsi_panel.h"
+#include "hw/display/msm_a6xx.h"
 #include "hw/display/msm_mdss.h"
 #include "hw/gpio/sm6350_tlmm.h"
+#include "hw/i2c/qcom_cci.h"
 #include "hw/i2c/qcom_geni_i2c.h"
 #include "hw/input/hx83112a.h"
+#include "hw/misc/sm7225_icp.h"
+#include "hw/misc/sm7225_ife.h"
+#include "hw/misc/st21nfc.h"
 #include "hw/intc/arm_gicv3.h"
 #include "hw/misc/msm_ce.h"
 #include "hw/misc/msm_smmu.h"
+#include "hw/misc/qcom_ipa.h"
 #include "hw/misc/qcom_ipcc.h"
+#include "hw/misc/qcom_modem.h"
+#include "hw/net/qcom_wcn3990.h"
 #include "hw/misc/qcom_pdc.h"
 #include "hw/misc/qcom_pka.h"
 #include "hw/misc/qcom_pmic_arb.h"
 #include "hw/misc/qcom_rpmh.h"
 #include "hw/misc/sm6350_gcc.h"
+#include "hw/misc/camera_chip.h"
+#include "hw/misc/pm8008.h"
 #include "hw/misc/sm7225_camera.h"
+#include "hw/misc/sm7225_cdm.h"
 #include "hw/misc/sm7225_other.h"
 #include "hw/sd/msm_sdhci.h"
 #include "hw/timer/qct-qtimer.h"
@@ -59,6 +73,7 @@
 #include "elf.h"
 #include "qobject/qlist.h"
 #include "system/address-spaces.h"
+#include "system/cpu-timers.h"
 #include "system/qtest.h"
 #include "system/system.h"
 #include "target/arm/arm-powerctl.h"
@@ -71,11 +86,13 @@
 #define FP4_NUM_CPUS        8
 /* QEMU counts the always-on processor too */
 #define FP4_NUM_ALL_CPUS    (FP4_NUM_CPUS + 1)
-#define FP4_COUNTER_HZ      19200000
+/* On a Mac's own processor its counter cannot be changed */
+#define FP4_COUNTER_HZ      (use_m4() ? 24000000 : 19200000)
 #define FP4_NUM_SPIS        960
 
 #define FP4_UFS_BASE        0x01d84000
 #define FP4_UFS_PHY_BASE    0x01d87000
+#define FP4_UFS_ICE_BASE    0x01d90000
 #define FP4_UFS_STREAM      0x80
 #define FP4_UFS_SPI         265
 /* The bootloader makes the serial number of the phone from that of the UFS */
@@ -105,6 +122,17 @@
 #define FP4_TOUCH_ADDRESS   0x48
 #define FP4_TOUCH_RESET_GPIO 21
 #define FP4_TOUCH_IRQ_GPIO  22
+#define FP4_ICP_BASE        0x0ac00000
+#define FP4_ICP_SPI         463
+#define FP4_ICP_STREAM      0xca2
+#define FP4_CDM_BASE        0x0ac48000
+#define FP4_CDM_SPI         469
+#define FP4_CDM_STREAM      0xc80
+#define FP4_IFE_STREAM      0x820
+#define FP4_CAMERA_POWER_ADDRESS 0x08
+#define FP4_NFC_ADDRESS     0x08
+#define FP4_NFC_RESET_GPIO  6
+#define FP4_NFC_IRQ_GPIO    9
 /* A special cable pulls it low, for XBL to enter the emergency mode (EDL) */
 #define FP4_NO_EDL_CABLE_GPIO 87
 #define FP4_CE_BAM_BASE     0x01dc4000
@@ -118,6 +146,13 @@
 #define FP4_GPU_SMMU_BASE   0x03d40000
 #define FP4_GPU_SMMU_BANKS_AT 0x8000
 #define FP4_GPU_SMMU_BANKS  8
+#define FP4_GPU_BASE        0x03d00000
+#define FP4_GPU_GMU_BASE    0x03d6a000
+#define FP4_GPU_SPI         300
+#define FP4_GPU_HFI_SPI     304
+#define FP4_GPU_GMU_SPI     305
+#define FP4_GPU_STREAM      0
+#define FP4_GPU_GMU_STREAM  5
 #define FP4_RPMH_BASE       0x18200000
 #define FP4_RPMH_SPI        3
 #define FP4_DISPLAY_RPMH_BASE 0x0af20000
@@ -128,6 +163,14 @@
 #define FP4_DISPLAY_STREAM  0x800
 #define FP4_IPCC_BASE       0x00400000
 #define FP4_IPCC_SPI        228
+#define FP4_IPA_GSI_BASE    0x01e04000
+#define FP4_IPA_REG_BASE    0x01e40000
+#define FP4_IPA_STREAM      0x440
+#define FP4_IPA_SPI         0x137
+#define FP4_IPA_GSI_SPI     0x1b0
+#define FP4_WLAN_BASE       0x18800000
+#define FP4_WLAN_STREAM     0x20
+#define FP4_WLAN_CE_SPI     0x19e       /* 12 Copy Engine IRQs: 0x19e..0x1a9 */
 #define FP4_COMMAND_DB_BASE 0x80860000
 #define FP4_IMEM_BASE       0x14680000
 #define FP4_IMEM_SIZE       0x2e000
@@ -153,6 +196,7 @@
 #define FP4_GICD_BASE       0x17a00000
 #define FP4_GICR_BASE       0x17a60000
 #define FP4_QTIMER_BASE     0x17c20000
+#define FP4_PS_HOLD         0x0c264000
 #define FP4_RAM_BASE        0x80000000ULL
 #define FP4_RAM_MAX         (8 * GiB)
 
@@ -162,6 +206,12 @@
 #define FP4_PPI_TIMER_VIRT  3
 #define FP4_PPI_PMU         5
 #define FP4_PPI_GIC_MAINT   8
+
+/* An experiment: 64-bit code of EL1 and EL0 runs on an Apple processor */
+static bool use_m4(void)
+{
+    return cpu_hw_init && getenv("FP4_M4");
+}
 
 static const struct {
     hwaddr addr;
@@ -195,12 +245,44 @@ static const struct {
     int spi;
     int unit;
 } fp4_camera[] = {
-    { 0x0ac48000, 469, SM7225_CAMERA_COMMANDS },
-    { 0x0acaf000, 465, SM7225_CAMERA_PICTURES },
-    { 0x0acb6000, 467, SM7225_CAMERA_PICTURES },
-    { 0x0acbd000, 718, SM7225_CAMERA_PICTURES },
     { 0x0acc4000, 472, SM7225_CAMERA_PICTURES },
     { 0x0ac6b000, 476, SM7225_CAMERA_MOTION },
+};
+
+/* Front ends for pictures. Their decoders are right behind them. */
+static const struct {
+    hwaddr addr;
+    int spi;
+    int decoder_spi;
+} fp4_ife[] = {
+    { 0x0acaf000, 465, 464 },
+    { 0x0acb6000, 467, 466 },
+    { 0x0acbd000, 718, 717 },
+};
+
+static const struct {
+    hwaddr addr;
+    int spi;
+} fp4_cci[] = {
+    { 0x0ac4a000, 468 },
+    { 0x0ac4b000, 462 },
+};
+
+/* Chips of the camera modules: controller, its bus, address, and name */
+static const struct {
+    int cci;
+    const char *bus;
+    uint8_t addr;
+    uint16_t id;
+} fp4_camera_chips[] = {
+    { 0, "i2c0", 0x1a, 0x0582 },        /* Main camera */
+    { 0, "i2c0", 0x50, 0 },             /* Its data, empty */
+    { 0, "i2c0", 0x28, 0 },             /* Moves its lens to focus */
+    { 0, "i2c0", 0x30, 0 },             /* Moves its lens against shaking */
+    { 0, "i2c1", 0x1a, 0x0582 },        /* Ultra-wide camera */
+    { 0, "i2c1", 0x50, 0 },             /* Its data, empty */
+    { 1, "i2c0", 0x10, 0x0576 },        /* Front camera */
+    { 1, "i2c0", 0x50, 0 },             /* Its data, empty */
 };
 
 /* Which interrupts the pins of the PDC are */
@@ -291,6 +373,16 @@ static const ARMCPRegInfo fp4_error_regs[] = {
     FP4_ERROR_REG("ERXMISC1_EL1", 5, 1),
 };
 
+/*
+ * How a Cortex-A55 works inside. TrustZone writes the last one if an interrupt
+ * comes just before it removes the power of a core.
+ */
+static const ARMCPRegInfo fp4_little_regs[] = {
+    FP4_CORE_REG("CPUACTLR_EL1", 0, 1, 0, 1),
+    FP4_CORE_REG("CPUECTLR_EL1", 0, 1, 4, 1),
+    FP4_CORE_REG("CPUPWRCTLR_EL1", 0, 2, 7, 1),
+};
+
 /* How a Cortex-A77 works inside, as in QEMU's similar Neoverse N1 */
 static const ARMCPRegInfo fp4_big_regs[] = {
     FP4_CORE_REG("CPUACTLR_EL1", 0, 1, 0, 1),
@@ -373,6 +465,8 @@ static void fp4_create_cpus(MachineState *machine, DeviceState **cpus)
         define_arm_cp_regs(ARM_CPU(cpus[i]), fp4_error_regs);
         if (big) {
             define_arm_cp_regs(ARM_CPU(cpus[i]), fp4_big_regs);
+        } else {
+            define_arm_cp_regs(ARM_CPU(cpus[i]), fp4_little_regs);
         }
     }
     for (int i = 0; i < ARRAY_SIZE(clusters); i++) {
@@ -549,9 +643,42 @@ static void fp4_create_display(MachineState *machine, DeviceState *gic,
                        qdev_get_gpio_in(gic, FP4_DISPLAY_SPI));
 }
 
-static I2CBus *fp4_touch_bus(MachineState *machine)
+/* The graphics processor has an SMMU of its own */
+static void fp4_create_gpu(MachineState *machine, DeviceState *gic)
 {
-    Object *obj = object_resolve_path_component(OBJECT(machine), "i2c8");
+    DeviceState *smmu = qdev_new(TYPE_MSM_SMMU);
+    DeviceState *dev = qdev_new(TYPE_MSM_A6XX);
+    SysBusDevice *sbd = SYS_BUS_DEVICE(dev);
+    MemoryRegion *stream, *gmu_stream;
+
+    object_property_add_child(OBJECT(machine), "gpu-smmu", OBJECT(smmu));
+    qdev_prop_set_bit(smmu, "aarch64", true);
+    qdev_prop_set_uint32(smmu, "bank-offset", FP4_GPU_SMMU_BANKS_AT);
+    qdev_prop_set_uint32(smmu, "num-banks", FP4_GPU_SMMU_BANKS);
+    stream = msm_smmu_add_stream(MSM_SMMU(smmu), "fp4.gpu-dma",
+                                 FP4_GPU_STREAM);
+    gmu_stream = msm_smmu_add_stream(MSM_SMMU(smmu), "fp4.gmu-dma",
+                                     FP4_GPU_GMU_STREAM);
+    sysbus_realize_and_unref(SYS_BUS_DEVICE(smmu), &error_fatal);
+    sysbus_mmio_map(SYS_BUS_DEVICE(smmu), 0, FP4_GPU_SMMU_BASE);
+
+    object_property_add_child(OBJECT(machine), "gpu", OBJECT(dev));
+    object_property_set_link(OBJECT(dev), "dma-mr", OBJECT(stream),
+                             &error_abort);
+    object_property_set_link(OBJECT(dev), "gmu-dma-mr", OBJECT(gmu_stream),
+                             &error_abort);
+    qdev_prop_set_uint32(dev, "smmu-base", FP4_GPU_SMMU_BASE);
+    sysbus_realize_and_unref(sbd, &error_fatal);
+    sysbus_mmio_map(sbd, 0, FP4_GPU_BASE);
+    sysbus_mmio_map(sbd, 1, FP4_GPU_GMU_BASE);
+    sysbus_connect_irq(sbd, 0, qdev_get_gpio_in(gic, FP4_GPU_SPI));
+    sysbus_connect_irq(sbd, 1, qdev_get_gpio_in(gic, FP4_GPU_HFI_SPI));
+    sysbus_connect_irq(sbd, 2, qdev_get_gpio_in(gic, FP4_GPU_GMU_SPI));
+}
+
+static I2CBus *fp4_i2c_bus(MachineState *machine, const char *name)
+{
+    Object *obj = object_resolve_path_component(OBJECT(machine), name);
 
     return QCOM_GENI_I2C(obj)->bus;
 }
@@ -562,13 +689,16 @@ static I2CBus *fp4_touch_bus(MachineState *machine)
  * Protected memory (RPMB): -global qcom-ufs.rpmb=<id>, or it is new each time
  */
 static DeviceState *fp4_create_dma_devices(MachineState *machine,
-                                           DeviceState *gic, DeviceState *pmic)
+                                           DeviceState *gic, DeviceState *pmic,
+                                           MemoryRegion **wlan_stream_out,
+                                           MemoryRegion **ipa_stream_out)
 {
     DeviceState *smmu = qdev_new(TYPE_MSM_SMMU);
     DeviceState *ufs = qdev_new(TYPE_QCOM_UFS), *dev = ufs;
     SysBusDevice *sbd = SYS_BUS_DEVICE(dev);
     MemoryRegion *stream, *usb_stream, *qup0_stream, *qup1_stream;
-    MemoryRegion *display_stream;
+    MemoryRegion *display_stream, *icp_stream, *cdm_stream, *ife_stream;
+    MemoryRegion *wlan_stream, *ipa_stream;
     int bank = 0;
     g_autofree char *serial = NULL;
 
@@ -586,6 +716,22 @@ static DeviceState *fp4_create_dma_devices(MachineState *machine,
                                       FP4_QUP1_STREAM);
     display_stream = msm_smmu_add_stream(MSM_SMMU(smmu), "fp4.display-dma",
                                          FP4_DISPLAY_STREAM);
+    icp_stream = msm_smmu_add_stream(MSM_SMMU(smmu), "fp4.icp-dma",
+                                     FP4_ICP_STREAM);
+    cdm_stream = msm_smmu_add_stream(MSM_SMMU(smmu), "fp4.cdm-dma",
+                                     FP4_CDM_STREAM);
+    ife_stream = msm_smmu_add_stream(MSM_SMMU(smmu), "fp4.ife-dma",
+                                     FP4_IFE_STREAM);
+    wlan_stream = msm_smmu_add_stream(MSM_SMMU(smmu), "fp4.wlan-dma",
+                                      FP4_WLAN_STREAM);
+    ipa_stream = msm_smmu_add_stream(MSM_SMMU(smmu), "fp4.ipa-dma",
+                                     FP4_IPA_STREAM);
+    if (wlan_stream_out) {
+        *wlan_stream_out = wlan_stream;
+    }
+    if (ipa_stream_out) {
+        *ipa_stream_out = ipa_stream;
+    }
     sysbus_realize_and_unref(SYS_BUS_DEVICE(smmu), &error_fatal);
     sysbus_mmio_map(SYS_BUS_DEVICE(smmu), 0, FP4_SMMU_BASE);
     for (int i = 0; i < ARRAY_SIZE(fp4_smmu_spis); i++) {
@@ -597,15 +743,42 @@ static DeviceState *fp4_create_dma_devices(MachineState *machine,
     fp4_create_i2c(machine, gic, qup0_stream, qup1_stream);
     fp4_create_display(machine, gic, display_stream);
 
-    /* Nothing is behind that of the graphics processor yet */
-    smmu = qdev_new(TYPE_MSM_SMMU);
-    object_property_add_child(OBJECT(machine), "gpu-smmu", OBJECT(smmu));
-    qdev_prop_set_bit(smmu, "aarch64", true);
-    qdev_prop_set_uint32(smmu, "bank-offset", FP4_GPU_SMMU_BANKS_AT);
-    qdev_prop_set_uint32(smmu, "num-banks", FP4_GPU_SMMU_BANKS);
-    sysbus_realize_and_unref(SYS_BUS_DEVICE(smmu), &error_fatal);
-    sysbus_mmio_map(SYS_BUS_DEVICE(smmu), 0, FP4_GPU_SMMU_BASE);
+    fp4_create_gpu(machine, gic);
 
+    dev = qdev_new(TYPE_SM7225_ICP);
+    object_property_add_child(OBJECT(machine), "icp", OBJECT(dev));
+    object_property_set_link(OBJECT(dev), "dma", OBJECT(icp_stream),
+                             &error_abort);
+    sysbus_realize_and_unref(SYS_BUS_DEVICE(dev), &error_fatal);
+    sysbus_mmio_map(SYS_BUS_DEVICE(dev), 0, FP4_ICP_BASE);
+    sysbus_connect_irq(SYS_BUS_DEVICE(dev), 0,
+                       qdev_get_gpio_in(gic, FP4_ICP_SPI));
+
+    dev = qdev_new(TYPE_SM7225_CDM);
+    object_property_add_child(OBJECT(machine), "cdm", OBJECT(dev));
+    object_property_set_link(OBJECT(dev), "dma", OBJECT(cdm_stream),
+                             &error_abort);
+    sysbus_realize_and_unref(SYS_BUS_DEVICE(dev), &error_fatal);
+    sysbus_mmio_map(SYS_BUS_DEVICE(dev), 0, FP4_CDM_BASE);
+    sysbus_connect_irq(SYS_BUS_DEVICE(dev), 0,
+                       qdev_get_gpio_in(gic, FP4_CDM_SPI));
+
+    for (int i = 0; i < ARRAY_SIZE(fp4_ife); i++) {
+        dev = qdev_new(TYPE_SM7225_IFE);
+        object_property_add_child(OBJECT(machine), "ife[*]", OBJECT(dev));
+        object_property_set_link(OBJECT(dev), "dma", OBJECT(ife_stream),
+                                 &error_abort);
+        sysbus_realize_and_unref(SYS_BUS_DEVICE(dev), &error_fatal);
+        sysbus_mmio_map(SYS_BUS_DEVICE(dev), 0, fp4_ife[i].addr);
+        sysbus_mmio_map(SYS_BUS_DEVICE(dev), 1,
+                        fp4_ife[i].addr + SM7225_IFE_SIZE);
+        sysbus_connect_irq(SYS_BUS_DEVICE(dev), 0,
+                           qdev_get_gpio_in(gic, fp4_ife[i].spi));
+        sysbus_connect_irq(SYS_BUS_DEVICE(dev), 1,
+                           qdev_get_gpio_in(gic, fp4_ife[i].decoder_spi));
+    }
+
+    dev = ufs;
     object_property_add_child(OBJECT(machine), "ufs", OBJECT(dev));
     object_property_set_link(OBJECT(dev), "dma", OBJECT(stream),
                              &error_abort);
@@ -616,6 +789,7 @@ static DeviceState *fp4_create_dma_devices(MachineState *machine,
     sysbus_realize_and_unref(sbd, &error_fatal);
     sysbus_mmio_map(sbd, 0, FP4_UFS_BASE);
     sysbus_mmio_map(sbd, 1, FP4_UFS_PHY_BASE);
+    sysbus_mmio_map(sbd, 2, FP4_UFS_ICE_BASE);
     sysbus_connect_irq(sbd, 0, qdev_get_gpio_in(gic, FP4_UFS_SPI));
 
     dev = qdev_new(TYPE_QCOM_DWC3_UDC);
@@ -689,6 +863,7 @@ static DeviceState *fp4_create_power(MachineState *machine, DeviceState *gic)
     sysbus_mmio_map(SYS_BUS_DEVICE(dev), 1, FP4_PMIC_WRITE_BASE);
     sysbus_mmio_map(SYS_BUS_DEVICE(dev), 2, FP4_PMIC_READ_BASE);
     sysbus_mmio_map(SYS_BUS_DEVICE(dev), 3, FP4_PMIC_IRQS_BASE);
+    sysbus_mmio_map(SYS_BUS_DEVICE(dev), 4, FP4_PS_HOLD);
 
     if (!machine->firmware) {
         db = qcom_rpmh_command_db(&size);
@@ -723,7 +898,12 @@ static void fp4_init(MachineState *machine)
 {
     DeviceState *cpus[FP4_NUM_CPUS], *gic, *pmic, *ufs, *uart, *tlmm, *other;
     DeviceState *sdhci, *ipcc, *dev;
+    DeviceState *cci[ARRAY_SIZE(fp4_cci)];
+    MemoryRegion *wlan_stream = NULL, *ipa_stream = NULL;
 
+    if (use_m4()) {
+        cpu_hw_init();
+    }
     if (machine->ram_size > FP4_RAM_MAX) {
         error_report("RAM size above the maximum of 8 GiB");
         exit(1);
@@ -732,7 +912,8 @@ static void fp4_init(MachineState *machine)
     gic = fp4_create_gic(machine, cpus);
     fp4_create_qtimer(machine, gic);
     pmic = fp4_create_power(machine, gic);
-    ufs = fp4_create_dma_devices(machine, gic, pmic);
+    ufs = fp4_create_dma_devices(machine, gic, pmic, &wlan_stream,
+                                 &ipa_stream);
     fp4_create_crypto(machine, gic);
     sysbus_create_simple(TYPE_SM6350_GCC, FP4_GCC_BASE, NULL);
     tlmm = sysbus_create_simple(TYPE_SM6350_TLMM, FP4_TLMM_BASE,
@@ -742,11 +923,18 @@ static void fp4_init(MachineState *machine)
 
     dev = DEVICE(i2c_slave_new(TYPE_HX83112A_TOUCH, FP4_TOUCH_ADDRESS));
     object_property_add_child(OBJECT(machine), "touch", OBJECT(dev));
-    i2c_slave_realize_and_unref(I2C_SLAVE(dev), fp4_touch_bus(machine),
+    i2c_slave_realize_and_unref(I2C_SLAVE(dev), fp4_i2c_bus(machine, "i2c8"),
                                 &error_fatal);
     qdev_connect_gpio_out(dev, 0, qdev_get_gpio_in(tlmm, FP4_TOUCH_IRQ_GPIO));
     qdev_connect_gpio_out(tlmm, FP4_TOUCH_RESET_GPIO,
                           qdev_get_gpio_in(dev, 0));
+
+    dev = DEVICE(i2c_slave_new(TYPE_ST21NFC, FP4_NFC_ADDRESS));
+    object_property_add_child(OBJECT(machine), "nfc", OBJECT(dev));
+    i2c_slave_realize_and_unref(I2C_SLAVE(dev), fp4_i2c_bus(machine, "i2c0"),
+                                &error_fatal);
+    qdev_connect_gpio_out(dev, 0, qdev_get_gpio_in(tlmm, FP4_NFC_IRQ_GPIO));
+    qdev_connect_gpio_out(tlmm, FP4_NFC_RESET_GPIO, qdev_get_gpio_in(dev, 0));
 
     uart = qdev_new(TYPE_QCOM_GENI_UART);
     object_property_add_child(OBJECT(machine), "uart9", OBJECT(uart));
@@ -780,9 +968,40 @@ static void fp4_init(MachineState *machine)
                            qdev_get_gpio_in(gic, fp4_camera[i].spi));
     }
 
+    /* The power of the cameras */
+    for (int i = 0; i < 2; i++) {
+        i2c_slave_create_simple(fp4_i2c_bus(machine, "i2c10"), TYPE_PM8008,
+                                FP4_CAMERA_POWER_ADDRESS + i);
+    }
+    for (int i = 0; i < ARRAY_SIZE(fp4_cci); i++) {
+        cci[i] = sysbus_create_simple(TYPE_QCOM_CCI, fp4_cci[i].addr,
+                                      qdev_get_gpio_in(gic, fp4_cci[i].spi));
+    }
+    for (int i = 0; i < ARRAY_SIZE(fp4_camera_chips); i++) {
+        BusState *bus = qdev_get_child_bus(cci[fp4_camera_chips[i].cci],
+                                           fp4_camera_chips[i].bus);
+        I2CSlave *chip = i2c_slave_new(TYPE_CAMERA_CHIP,
+                                       fp4_camera_chips[i].addr);
+
+        qdev_prop_set_uint16(DEVICE(chip), "id", fp4_camera_chips[i].id);
+        i2c_slave_realize_and_unref(chip, I2C_BUS(bus), &error_fatal);
+    }
+
     ipcc = sysbus_create_simple(TYPE_QCOM_IPCC, FP4_IPCC_BASE, NULL);
     sysbus_connect_irq(SYS_BUS_DEVICE(ipcc), QCOM_IPCC_APPS,
                        qdev_get_gpio_in(gic, FP4_IPCC_SPI));
+
+    dev = qdev_new(TYPE_QCOM_IPA);
+    object_property_add_child(OBJECT(machine), "ipa", OBJECT(dev));
+    object_property_set_link(OBJECT(dev), "dma", OBJECT(ipa_stream),
+                             &error_abort);
+    sysbus_realize_and_unref(SYS_BUS_DEVICE(dev), &error_fatal);
+    sysbus_mmio_map(SYS_BUS_DEVICE(dev), 0, FP4_IPA_GSI_BASE);
+    sysbus_mmio_map(SYS_BUS_DEVICE(dev), 1, FP4_IPA_REG_BASE);
+    sysbus_connect_irq(SYS_BUS_DEVICE(dev), 0,
+                       qdev_get_gpio_in(gic, FP4_IPA_SPI));
+    sysbus_connect_irq(SYS_BUS_DEVICE(dev), 1,
+                       qdev_get_gpio_in(gic, FP4_IPA_GSI_SPI));
 
     other = qdev_new(TYPE_SM7225_OTHER);
     object_property_add_child(OBJECT(machine), "other", OBJECT(other));
@@ -796,6 +1015,7 @@ static void fp4_init(MachineState *machine)
     }
     if (machine->firmware && machine->smp.cpus == FP4_NUM_ALL_CPUS) {
         DeviceState *aop = fp4_create_aop(machine);
+        DeviceState *modem = qdev_new(TYPE_QCOM_MODEM);
 
         qdev_connect_gpio_out_named(other, "aop-start", 0,
                                     qdev_get_gpio_in_named(aop, "start", 0));
@@ -803,6 +1023,29 @@ static void fp4_init(MachineState *machine)
                                     qdev_get_gpio_in(aop, FP4_AOP_MEMORY_IRQ));
         sysbus_connect_irq(SYS_BUS_DEVICE(ipcc), QCOM_IPCC_AOP,
                            qdev_get_gpio_in(aop, FP4_AOP_IPCC_IRQ));
+
+        object_property_add_child(OBJECT(machine), "modem", OBJECT(modem));
+        object_property_set_link(OBJECT(modem), "ipcc", OBJECT(ipcc),
+                                 &error_abort);
+        sysbus_realize_and_unref(SYS_BUS_DEVICE(modem), &error_fatal);
+        qdev_connect_gpio_out_named(other, "modem-start", 0,
+                                    qdev_get_gpio_in_named(modem, "start", 0));
+        sysbus_connect_irq(SYS_BUS_DEVICE(ipcc), QCOM_IPCC_MPSS,
+                           qdev_get_gpio_in_named(modem, "ipcc", 0));
+
+        dev = qdev_new(TYPE_QCOM_WCN3990);
+        object_property_add_child(OBJECT(machine), "wlan", OBJECT(dev));
+        object_property_set_link(OBJECT(dev), "modem", OBJECT(modem),
+                                 &error_abort);
+        object_property_set_link(OBJECT(dev), "dma", OBJECT(wlan_stream),
+                                 &error_abort);
+        qemu_configure_nic_device(dev, true, NULL);
+        sysbus_realize_and_unref(SYS_BUS_DEVICE(dev), &error_fatal);
+        sysbus_mmio_map(SYS_BUS_DEVICE(dev), 0, FP4_WLAN_BASE);
+        for (int i = 0; i < WCN3990_NUM_CE; i++) {
+            sysbus_connect_irq(SYS_BUS_DEVICE(dev), i,
+                               qdev_get_gpio_in(gic, FP4_WLAN_CE_SPI + i));
+        }
     }
 
     for (int i = 0; i < ARRAY_SIZE(fp4_internal_ram); i++) {
@@ -829,8 +1072,39 @@ static void fp4_init(MachineState *machine)
     }
 }
 
+static void fp4_get_clock_divisor(Object *obj, Visitor *v, const char *name,
+                                  void *opaque, Error **errp)
+{
+    uint32_t divisor = cpu_clock_divisor;
+
+    visit_type_uint32(v, name, &divisor, errp);
+}
+
+static void fp4_set_clock_divisor(Object *obj, Visitor *v, const char *name,
+                                  void *opaque, Error **errp)
+{
+    uint32_t divisor;
+
+    if (!visit_type_uint32(v, name, &divisor, errp)) {
+        return;
+    }
+    if (divisor < 1 || divisor > 100) {
+        error_setg(errp, "'%s' must be between 1 and 100", name);
+        return;
+    }
+    cpu_clock_set_divisor(divisor);
+}
+
 static void fp4_machine_init(MachineClass *mc)
 {
+    ObjectClass *oc = OBJECT_CLASS(mc);
+
+    object_class_property_add(oc, "clock-divisor", "uint32", NULL,
+                              fp4_get_clock_divisor, fp4_set_clock_divisor,
+                              NULL, NULL);
+    object_class_property_set_description(oc, "clock-divisor",
+        "The phone's clock runs at this fraction of the real speed; can be "
+        "changed while it runs");
     mc->desc = "Fairphone 4 (Snapdragon 750G, incomplete)";
     mc->init = fp4_init;
     mc->min_cpus = 1;

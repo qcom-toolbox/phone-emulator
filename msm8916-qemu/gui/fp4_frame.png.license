@@ -1,0 +1,11 @@
+SPDX-License-Identifier: CC-BY-SA-2.0
+
+fp4_frame.png is derived from "Flat UI Grey (51536052830).png" by Fairphone:
+  Source:   https://commons.wikimedia.org/wiki/File:Flat_UI_Grey_(51536052830).png
+  Author:   Fairphone (originally published on Flickr)
+  License:  Creative Commons Attribution-ShareAlike 2.0 Generic (CC BY-SA 2.0)
+            https://creativecommons.org/licenses/by-sa/2.0/
+
+Modifications: cropped to the front view of the Fairphone 4, resized to
+939x2000, and the display area was made transparent so the emulated screen
+renders underneath the frame.

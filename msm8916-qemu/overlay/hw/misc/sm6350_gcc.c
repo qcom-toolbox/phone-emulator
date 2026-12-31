@@ -52,6 +52,9 @@ static const struct {
     { 0x7000, BIT(7), 42, 0, 0 },               /* 806.4 MHz */
 };
 
+/* Dividers for what the 600 MHz give to the GPU and to the NPU: 1 means half */
+static const uint32_t gcc_half[] = { 0x4514c, 0x4ce00 };
+
 static const uint32_t gcc_gdscs[] = {
     0x1a004, 0x3a004, 0xb7040, 0xb7044,
     0x40004,                    /* Used by XBL; its purpose is not known */
@@ -165,6 +168,9 @@ static void gcc_reset_hold(Object *obj, ResetType type)
         s->regs[(gcc_plls[i].base + PLL_L_VAL) / 4] = gcc_plls[i].l_val;
         s->regs[(gcc_plls[i].base + PLL_FRAC) / 4] = gcc_plls[i].frac;
         s->regs[(gcc_plls[i].base + PLL_USER_CTL) / 4] = gcc_plls[i].user_ctl;
+    }
+    for (int i = 0; i < ARRAY_SIZE(gcc_half); i++) {
+        s->regs[gcc_half[i] / 4] = 1;
     }
     for (int i = 0; i < ARRAY_SIZE(gcc_gdscs); i++) {
         s->regs[gcc_gdscs[i] / 4] = GDSCR_COLLAPSE;

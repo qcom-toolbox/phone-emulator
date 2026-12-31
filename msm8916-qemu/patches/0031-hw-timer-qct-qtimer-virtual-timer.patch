@@ -1,0 +1,161 @@
+hw/timer/qct-qtimer: registers of the virtual timer
+
+Each frame also has a virtual counter and a virtual timer. Linux for Qualcomm's
+phones asks for the latter when the last CPU goes to sleep, to know when the
+whole chip has to wake up. That was a bus error, and the kernel stopped: always
+when the phone had nothing to do for the first time.
+
+There is no offset between the counters. The interrupt of the virtual timer is
+not connected, as nobody starts this timer.
+
+--- a/hw/timer/qct-qtimer.c
++++ b/hw/timer/qct-qtimer.c
+@@ -40,6 +40,8 @@
+ 
+ #define QCT_QTIMER_CNTPCT_LO (0x000)
+ #define QCT_QTIMER_CNTPCT_HI (0x004)
++#define QCT_QTIMER_CNTVCT_LO (0x008)
++#define QCT_QTIMER_CNTVCT_HI (0x00c)
+ #define QCT_QTIMER_CNT_FREQ (0x010)
+ #define QCT_QTIMER_CNTPL0ACR (0x014)
+ #define QCT_QTIMER_CNTPL0ACR_PL0CTEN (1 << 9)
+@@ -52,6 +54,10 @@
+ #define QCT_QTIMER_CNT_HI_BITS 24
+ #define QCT_QTIMER_CNTP_TVAL (0x028)
+ #define QCT_QTIMER_CNTP_CTL (0x02c)
++#define QCT_QTIMER_CNTV_CVAL_LO (0x030)
++#define QCT_QTIMER_CNTV_CVAL_HI (0x034)
++#define QCT_QTIMER_CNTV_TVAL (0x038)
++#define QCT_QTIMER_CNTV_CTL (0x03c)
+ #define QCT_QTIMER_CNTP_CTL_ENABLE (1 << 0)
+ #define QCT_QTIMER_CNTP_CTL_INTEN (1 << 1)
+ #define QCT_QTIMER_CNTP_CTL_ISTAT (1 << 2)
+@@ -67,6 +73,8 @@
+     uint32_t cnt_ctrl;
+     uint32_t cntpl0acr;
+     uint32_t int_level;
++    uint64_t virt_cntval;   /* The same for the virtual timer */
++    uint32_t virt_control;
+     qemu_irq irq;
+ } QCTHextimerState;
+ 
+@@ -304,6 +312,18 @@
+         acr = QCT_QTIMER_AC_CNTACR_RPCT;
+         pl0acr = QCT_QTIMER_CNTPL0ACR_PL0PCTEN;
+         break;
++    case QCT_QTIMER_CNTVCT_LO:
++    case QCT_QTIMER_CNTVCT_HI:
++        acr = QCT_QTIMER_AC_CNTACR_RPVCT;
++        pl0acr = QCT_QTIMER_CNTPL0ACR_PL0VCTEN;
++        break;
++    case QCT_QTIMER_CNTV_CVAL_LO:
++    case QCT_QTIMER_CNTV_CVAL_HI:
++    case QCT_QTIMER_CNTV_TVAL:
++    case QCT_QTIMER_CNTV_CTL:
++        acr = QCT_QTIMER_AC_CNTACR_RWVT;
++        pl0acr = QCT_QTIMER_CNTPL0ACR_PL0TVEN;
++        break;
+     case QCT_QTIMER_CNTP_CVAL_LO:
+     case QCT_QTIMER_CNTP_CVAL_HI:
+     case QCT_QTIMER_CNTP_TVAL:
+@@ -359,9 +379,27 @@
+         /* HI half is 24-bit per TRM; bits [31:24] are reserved. */
+         *data = extract64(s->cntval, 32, QCT_QTIMER_CNT_HI_BITS);
+         return MEMTX_OK;
++    case QCT_QTIMER_CNTV_CVAL_LO:
++        *data = extract64(s->virt_cntval, 0, 32);
++        return MEMTX_OK;
++    case QCT_QTIMER_CNTV_CVAL_HI:
++        *data = extract64(s->virt_cntval, 32, QCT_QTIMER_CNT_HI_BITS);
++        return MEMTX_OK;
++    case QCT_QTIMER_CNTV_TVAL:
++        *data = (uint32_t)(s->virt_cntval - hex_timer_now(s));
++        return MEMTX_OK;
++    case QCT_QTIMER_CNTV_CTL:
++        *data = s->virt_control;
++        if ((s->virt_control & QCT_QTIMER_CNTP_CTL_ENABLE) &&
++            hex_timer_now(s) >= s->virt_cntval) {
++            *data |= QCT_QTIMER_CNTP_CTL_ISTAT;
++        }
++        return MEMTX_OK;
++    case QCT_QTIMER_CNTVCT_LO:
+     case QCT_QTIMER_CNTPCT_LO:
+         *data = extract64(hex_timer_now(s), 0, 32);
+         return MEMTX_OK;
++    case QCT_QTIMER_CNTVCT_HI:
+     case QCT_QTIMER_CNTPCT_HI:
+         *data = extract64(hex_timer_now(s), 32, QCT_QTIMER_CNT_HI_BITS);
+         return MEMTX_OK;
+@@ -439,6 +477,26 @@
+                     QCT_QTIMER_CNT_MASK;
+         hex_timer_rearm(s);
+         break;
++    case QCT_QTIMER_CNTV_CVAL_LO:
++        s->virt_cntval = deposit64(s->virt_cntval, 0, 32, value);
++        break;
++    case QCT_QTIMER_CNTV_CVAL_HI:
++        s->virt_cntval = deposit64(s->virt_cntval, 32,
++                                   QCT_QTIMER_CNT_HI_BITS, value) &
++                         QCT_QTIMER_CNT_MASK;
++        break;
++    case QCT_QTIMER_CNTV_TVAL:
++        s->virt_cntval = (hex_timer_now(s) + (int64_t)(int32_t)value) &
++                         QCT_QTIMER_CNT_MASK;
++        break;
++    case QCT_QTIMER_CNTV_CTL:
++        s->virt_control = value & ~QCT_QTIMER_CNTP_CTL_ISTAT;
++        if ((value & QCT_QTIMER_CNTP_CTL_ENABLE) &&
++            !(value & QCT_QTIMER_CNTP_CTL_INTEN)) {
++            qemu_log_mask(LOG_UNIMP, "%s: interrupt of the virtual timer\n",
++                          __func__);
++        }
++        break;
+     case QCT_QTIMER_CNTPL0ACR:
+         if (!view) {
+             s->cntpl0acr = value;
+@@ -483,6 +541,25 @@
+     },
+ };
+ 
++static bool qct_hextimer_virt_needed(void *opaque)
++{
++    QCTHextimerState *s = opaque;
++
++    return s->virt_cntval || s->virt_control;
++}
++
++static const VMStateDescription vmstate_qct_hextimer_virt = {
++    .name = "qct-hextimer/virt",
++    .version_id = 1,
++    .minimum_version_id = 1,
++    .needed = qct_hextimer_virt_needed,
++    .fields = (const VMStateField[]) {
++        VMSTATE_UINT64(virt_cntval, QCTHextimerState),
++        VMSTATE_UINT32(virt_control, QCTHextimerState),
++        VMSTATE_END_OF_LIST()
++    }
++};
++
+ static const VMStateDescription vmstate_qct_hextimer = {
+     .name = "qct-hextimer",
+     .version_id = 1,
+@@ -496,6 +573,10 @@
+         VMSTATE_UINT32(int_level, QCTHextimerState),
+         VMSTATE_TIMER_PTR(timer, QCTHextimerState),
+         VMSTATE_END_OF_LIST()
++    },
++    .subsections = (const VMStateDescription * const []) {
++        &vmstate_qct_hextimer_virt,
++        NULL
+     }
+ };
+ 
+@@ -590,6 +671,8 @@
+                       QCT_QTIMER_AC_CNTACR_RVOFF | QCT_QTIMER_AC_CNTACR_RFRQ |
+                       QCT_QTIMER_AC_CNTACR_RPVCT | QCT_QTIMER_AC_CNTACR_RPCT;
+         t->cntval = 0;
++        t->virt_cntval = 0;
++        t->virt_control = 0;
+         t->cntpl0acr = 0;
+         t->int_level = 0;
+         t->offset_ns = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL);

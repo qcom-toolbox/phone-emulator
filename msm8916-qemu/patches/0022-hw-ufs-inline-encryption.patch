@@ -1,0 +1,154 @@
+hw/ufs: inline encryption
+
+A request can ask the controller to encrypt its data on the way. That was
+ignored, and the data went to the disk as it was. Now a host controller can
+supply the encryption, and where none does, such a request fails.
+
+--- a/hw/ufs/lu.c
++++ b/hw/ufs/lu.c
+@@ -167,6 +167,60 @@
+         MIN(u->hid_fragment_count + 1, UFS_HID_MAX_FRAGMENTS);
+ }
+ 
++static bool ufs_crypt(UfsRequest *req, bool encrypt)
++{
++    uint32_t key = le32_to_cpu(req->utrd.header.dword_0) & 0xff;
++    uint64_t number = le32_to_cpu(req->utrd.header.dword_1) |
++                      (uint64_t)le32_to_cpu(req->utrd.header.dword_3) << 32;
++
++    return req->hc->crypt(req->hc, key, number, req->bounce, req->sg->size,
++                          encrypt);
++}
++
++/*
++ * The data of a request with encryption: it goes through a buffer, which is
++ * encrypted before the first byte is written, or decrypted after the last one
++ * was read.
++ */
++static void ufs_scsi_transfer_data(SCSIRequest *scsi_req, uint32_t len)
++{
++    UfsRequest *req = scsi_req->hba_private;
++    uint8_t *buf = scsi_req_get_buf(scsi_req);
++    bool write = scsi_req->cmd.mode == SCSI_XFER_TO_DEV;
++    uint64_t size = req->sg->size;
++
++    if (!req->bounce) {
++        req->bounce = g_malloc0(size);
++        if (write && (dma_buf_write(req->bounce, size, NULL, req->sg,
++                                    MEMTXATTRS_UNSPECIFIED) ||
++                      !ufs_crypt(req, true))) {
++            goto fail;
++        }
++    }
++    if (len > size - req->bounce_done) {
++        goto fail;
++    }
++    if (write) {
++        memcpy(buf, req->bounce + req->bounce_done, len);
++    } else {
++        memcpy(req->bounce + req->bounce_done, buf, len);
++    }
++    req->bounce_done += len;
++    if (!write && req->bounce_done == size &&
++        (!ufs_crypt(req, false) ||
++         dma_buf_read(req->bounce, size, NULL, req->sg,
++                      MEMTXATTRS_UNSPECIFIED))) {
++        goto fail;
++    }
++    scsi_req_continue(scsi_req);
++    return;
++
++fail:
++    /* This drops the reference that the completion would have dropped */
++    scsi_req_cancel(scsi_req);
++    ufs_complete_req(req, UFS_REQUEST_FAIL);
++}
++
+ static void ufs_scsi_command_complete(SCSIRequest *scsi_req, size_t resid)
+ {
+     UfsRequest *req = scsi_req->hba_private;
+@@ -204,7 +258,7 @@
+ static QEMUSGList *ufs_get_sg_list(SCSIRequest *scsi_req)
+ {
+     UfsRequest *req = scsi_req->hba_private;
+-    return req->sg;
++    return req->encrypted ? NULL : req->sg;
+ }
+ 
+ static const struct SCSIBusInfo ufs_scsi_info = {
+@@ -214,6 +268,7 @@
+     .max_channel = 0,
+ 
+     .get_sg_list = ufs_get_sg_list,
++    .transfer_data = ufs_scsi_transfer_data,
+     .complete = ufs_scsi_command_complete,
+     .cancel = ufs_scsi_command_cancelled,
+ };
+@@ -483,8 +538,8 @@
+ 
+     /*
+      * scsi-hd moves as many bytes as the SG list holds, and without an SG
+-     * list it would call the transfer_data callback, which ufs-lu does not
+-     * set. A UFS device moves what the CDB asks for, so fit the PRDT to the
++     * list it would call the transfer_data callback, which is only there for
++     * encryption. A UFS device moves what the CDB asks for, so fit the PRDT to the
+      * transfer length, and fail a request whose PRDT describes less, a
+      * missing PRDT included, with OCS MISMATCH DATA BUFFER SIZE, as
+      * virtio-scsi fails a buffer that does not match the command. The
+--- a/hw/ufs/ufs.c
++++ b/hw/ufs/ufs.c
+@@ -2730,6 +2730,16 @@
+         return;
+     }
+ 
++    if (le32_to_cpu(req->utrd.header.dword_0) &
++        UFS_UTP_REQ_DESC_CRYPTO_ENABLE_CMD) {
++        /* Do not store what should be encrypted */
++        if (!req->hc->crypt) {
++            ufs_complete_req(req, UFS_REQUEST_FAIL);
++            return;
++        }
++        req->encrypted = req->sg != NULL;
++    }
++
+     if (ufs_fault_inject_exec_req(req)) {
+         return;
+     }
+@@ -2846,6 +2856,9 @@
+         req->sg = NULL;
+         req->data_len = 0;
+     }
++    g_clear_pointer(&req->bounce, g_free);
++    req->bounce_done = 0;
++    req->encrypted = false;
+ 
+     memset(&req->utrd, 0, sizeof(req->utrd));
+     memset(&req->req_upiu, 0, sizeof(req->req_upiu));
+--- a/hw/ufs/ufs.h
++++ b/hw/ufs/ufs.h
+@@ -67,6 +67,11 @@
+     QEMUSGList *sg;
+     uint32_t data_len;
+ 
++    /* for inline encryption: all data of the command, and how much is done */
++    bool encrypted;
++    uint8_t *bounce;
++    uint64_t bounce_done;
++
+     /* for MCQ */
+     struct UfsSq *sq;
+     struct UfsCqEntry cqe;
+@@ -199,6 +204,13 @@
+     Attributes attributes;
+     Flags flags;
+ 
++    /*
++     * Encrypt or decrypt data units, from the given number on, with a key of
++     * the host controller. False if that key cannot do it. NULL: no encryption.
++     */
++    bool (*crypt)(struct UfsHc *u, unsigned key, uint64_t number, uint8_t *buf,
++                  size_t len, bool encrypt);
++
+     qemu_irq irq;
+     QEMUBH *doorbell_bh;
+     QEMUBH *complete_bh;

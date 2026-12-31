@@ -78,6 +78,7 @@ class Fastboot(Usbip):
         lines = []
         while True:
             r = self.urb(1, 1, length=256).decode(errors="replace")
+            r = r.rstrip("\0")
             kind, rest = r[:4], r[4:]
             if kind == "INFO":
                 lines.append(rest)

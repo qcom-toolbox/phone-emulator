@@ -1,0 +1,20 @@
+qemu-timer: the clock stands still while a Mac sleeps
+
+CLOCK_MONOTONIC goes on on macOS while the computer sleeps; on Linux it does not.
+Closing the lid of a laptop for a night put the clock of the guest forward by
+hours at once, and its kernel stopped.
+
+--- a/include/qemu/timer.h
++++ b/include/qemu/timer.h
+@@ -866,7 +866,11 @@
+ {
+     if (use_rt_clock) {
+         struct timespec ts;
++#ifdef __APPLE__
++        clock_gettime(CLOCK_UPTIME_RAW, &ts);
++#else
+         clock_gettime(CLOCK_MONOTONIC, &ts);
++#endif
+         return ts.tv_sec * 1000000000LL + ts.tv_nsec;
+     } else {
+         /* XXX: using gettimeofday leads to problems if the date

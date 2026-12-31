@@ -13,7 +13,10 @@
 #define TYPE_QCOM_PMIC_ARB "qcom-pmic-arb"
 OBJECT_DECLARE_SIMPLE_TYPE(QcomPmicArbState, QCOM_PMIC_ARB)
 
-/* MMIO region 0: core, 1: channels to write, 2: channels to read, 3: interrupts */
+/*
+ * MMIO region 0: core, 1: channels to write, 2: channels to read, 3: interrupts,
+ * 4: the line that keeps the power on (of the phone's chip, not of this unit)
+ */
 #define QCOM_PMIC_ARB_CORE_SIZE     0x1100
 #define QCOM_PMIC_ARB_WRITE_SIZE    0x2000000
 #define QCOM_PMIC_ARB_READ_SIZE     0x100000
@@ -40,6 +43,7 @@ struct QcomPmicArbState {
     MemoryRegion write;
     MemoryRegion read;
     MemoryRegion irqs;
+    MemoryRegion ps_hold;
     qemu_irq irq;
     /* Slave and peripheral of every channel */
     uint32_t map[QCOM_PMIC_ARB_NUM_CHANNELS];

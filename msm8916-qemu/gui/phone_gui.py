@@ -56,8 +56,9 @@ class Machine:
         self.version, self.pixels = 0, None
         self.wanted = 0
         # The emulator writes its pictures here; see msm_mdss.h
-        self.shared = tempfile.NamedTemporaryFile(dir="/dev/shm",
-                                                  prefix="redmi2-")
+        self.shared = tempfile.NamedTemporaryFile(
+            dir="/dev/shm" if os.path.isdir("/dev/shm") else None,  # macOS
+            prefix="redmi2-")
         self.shared.truncate(8 << 20)
         self.frames = mmap.mmap(self.shared.fileno(), 0)
         threading.Thread(target=self.watch, daemon=True).start()
@@ -225,6 +226,8 @@ class Machine:
     @staticmethod
     def room():
         """Linux ends some program when the memory is full, maybe a phone"""
+        if not os.path.exists("/proc/meminfo"):     # macOS swaps instead
+            return
         with open("/proc/meminfo") as f:
             free = int(re.search(r"MemAvailable:\s+(\d+)", f.read())[1])
         if free < 2 << 20:
@@ -574,6 +577,8 @@ class Handler(BaseHTTPRequestHandler):
                 "computer": m.link.on, "usb": m.link.mode,
                 "client": bool(m.link.client), "ports": m.link.ports,
                 "usb_problem": m.link.problem,
+                "native": getattr(m, "native", False),
+                "can_native": getattr(m, "can_native", False),
                 "seconds": time.time() - m.since if on else 0}).encode())
         elif path == "/saved":
             try:

@@ -21,6 +21,7 @@ struct Sm7225OtherState {
 
     MemoryRegion iomem;
     qemu_irq aop_start;
+    qemu_irq modem_start;
     qemu_irq memory_done;   /* For the always-on processor */
     qemu_irq core_on[SM7225_NUM_CORES];
     uint64_t ram_size;      /* What the memory chips say */

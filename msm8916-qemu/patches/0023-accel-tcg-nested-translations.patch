@@ -1,0 +1,50 @@
+accel/tcg: a nested translation does not end the outer one
+
+To invalidate a page on all CPUs, a CPU first looks whether another one can
+have it, and leaves the others alone if not. A CPU that is just looking up a
+translation says so with a flag, because what it has read is not in its TLB
+yet. But the tables that it reads have to be translated as well. If that was
+not in the TLB either, the flag was cleared at the end of this inner lookup,
+before the outer one had even read its entry. Then an invalidation in between
+missed this CPU, which went on to use the old page, for any length of time.
+
+Restore the flag to what it was. When a fault leaves the lookup early, it is
+cleared as before.
+
+--- a/accel/tcg/cputlb.c
++++ b/accel/tcg/cputlb.c
+@@ -1300,6 +1300,11 @@
+ {
+     const TCGCPUOps *ops = cpu->cc->tcg_ops;
+     CPUTLBEntryFull full;
++    /*
++     * The page tables have translations of their own, which are looked up in
++     * the middle of this. The end of that is not the end of ours.
++     */
++    bool outer = cpu->neg.tlb.c.filling;
+ 
+     qatomic_set(&cpu->neg.tlb.c.filling, true);
+     /* Pairs with tlb_flush_page_is_local.  */
+@@ -1309,7 +1314,7 @@
+         if (ops->tlb_fill_align(cpu, &full, addr, type, mmu_idx,
+                                 memop, size, probe, ra)) {
+             tlb_set_page_full(cpu, mmu_idx, addr, &full);
+-            qatomic_store_release(&cpu->neg.tlb.c.filling, false);
++            qatomic_store_release(&cpu->neg.tlb.c.filling, outer);
+             return true;
+         }
+     } else {
+@@ -1318,11 +1323,11 @@
+             ops->do_unaligned_access(cpu, addr, type, mmu_idx, ra);
+         }
+         if (ops->tlb_fill(cpu, addr, size, type, mmu_idx, probe, ra)) {
+-            qatomic_store_release(&cpu->neg.tlb.c.filling, false);
++            qatomic_store_release(&cpu->neg.tlb.c.filling, outer);
+             return true;
+         }
+     }
+-    qatomic_store_release(&cpu->neg.tlb.c.filling, false);
++    qatomic_store_release(&cpu->neg.tlb.c.filling, outer);
+     assert(probe);
+     return false;
+ }

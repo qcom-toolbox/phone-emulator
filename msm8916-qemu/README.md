@@ -4,9 +4,9 @@ A hardware model of a real phone for QEMU, and an app around it. It contains no 
 
 > **No firmware here.** The phone's firmware, recovery and systems belong to their makers. They are not part of this repository, and it does not say where to get them. Please do not ask for them or post links to them in issues. Without the firmware of this phone the emulated phone does not start; the tests that need none are marked below.
 >
-> This is an independent project, not connected with or approved by Xiaomi, Qualcomm, Google or the TWRP and LineageOS projects. Product names only say what is emulated.
+> This is an independent project, not connected with or approved by Xiaomi, Fairphone, Qualcomm, Google or the TWRP and LineageOS projects. Product names only say what is emulated.
 
-Two machines: `wt88047` (Xiaomi Redmi 2) and `dragonboard410c` (the reference board, for code built from source).
+Three machines: `wt88047` (Xiaomi Redmi 2), `dragonboard410c` (the reference board, for code built from source) and `fairphone4` (Fairphone 4, SM7225; see [Fairphone 4](#fairphone-4) below and [its plan](../fairphone4-plan.md)).
 
 The Redmi 2 starts from a substitute for its boot ROM and then runs Xiaomi's own SBL1, TrustZone, hypervisor, RPM firmware and `aboot`, unmodified. Fastboot is reachable from a PC over USB. An unmodified TWRP can be flashed, shows its interface, reacts to touch and answers ADB.
 
@@ -106,6 +106,37 @@ Everything is in `~/.local/share/redmi2` (the phone is `phone.qcow2`, on top of 
 
 The window needs X11 or XWayland. Tried from start to end on Arch Linux only, in a container with Openbox; the package names of the other distributions were looked up in their package lists, but setup has not run there.
 
+### Fairphone 4
+
+The Fairphone 4 (`-M fairphone4`) runs its own unmodified firmware (XBL, AOP, TrustZone, hypervisor, UEFI, ABL), Fastboot, Recovery and Android 15 with its own Adreno 619 graphics driver, camera pipeline, NFC controller, virtual LTE modem (3GPP test PLMN `001-01` and official test IMEI `004999010640000`) and single-AP shared Wi-Fi (`"Fairphone Wi-Fi"` via QEMU `libslirp` user-mode NAT); see [fairphone4-plan.md](../fairphone4-plan.md) for hardware details and limits.
+
+**One-command setup (macOS and Linux).** You need the Fairphone 4's factory firmware images (`rawprogram*.xml`, `super.img`, `userdata.img`, `frp_for_factory.img`, etc. — not included in this repository) as a folder or `.zip`/`.tar.*` archive:
+
+```
+# macOS (uses Apple Silicon HVF acceleration automatically on M3 or later)
+bash gui/setup_fp4_mac.sh /path/to/fairphone4-firmware
+
+# Linux
+bash gui/setup_fp4_linux.sh /path/to/fairphone4-firmware
+```
+
+Each script checks and offers to install missing build and runtime dependencies (Homebrew on macOS; `pacman`, `dnf`, `zypper` or `apt-get` on Linux), builds QEMU via `build.sh`, prepares `~/msm8916-qemu/work-fp4` (first run takes about 15 minutes and ~10 GB), and installs the desktop app (`~/Applications/Fairphone 4.app` on macOS, or `~/.local/bin/fairphone4` and an application-menu launcher on Linux). Run the script again without a firmware path to rebuild QEMU and update the app without recreating storage; on Linux, `--uninstall` removes the launcher while keeping phone storage.
+
+Without the installer scripts, build QEMU with `bash build.sh`, prepare storage with `python3 tests/fp4_android.py <firmware folder> ~/msm8916-qemu/work-fp4`, and launch:
+
+```
+python3 gui/fp4_app.pyw [~/msm8916-qemu/work-fp4]
+```
+
+**Using the Fairphone 4 app:**
+
+- **Real frame and side keys.** The window uses a Fairphone 4 front frame with right-side Volume Up, Volume Down and Power buttons. Drag the frame to move the window; closing the window asks Android to shut down cleanly.
+- **ADB and Fastboot.** Click the **`>_`** button on the floating toolbar (or **ADB & Fastboot connection…** in the `⋯` menu) to see USB status, switch the USB cable between computer and wall charger, copy ready-to-use `adb` (`127.0.0.1:8937`) and `fastboot` (`tcp:127.0.0.1:8938`) commands, or open a terminal preconfigured with `ANDROID_SERIAL` and `fastboot`. On first ADB connection from your computer, accept the "Allow USB debugging?" prompt on the phone's screen.
+- **Fastboot and Recovery.** Use **Boot / Restart into** in the **`>_`** window (or **Restart into Android / Fastboot / Recovery** in the `⋯` menu) to boot or restart directly into Fastboot or Recovery. In Recovery, press Power + Volume Up to open the menu and Volume keys to navigate.
+- **Touchscreen or Android mouse & keyboard.** By default clicks simulate a finger on the touchscreen. Choose **Input → Mouse & keyboard (Android pointer)** in the `⋯` menu (once Android is running and ADB is authorized) to attach a virtual USB HID mouse and keyboard over `/dev/uhid` (`gui/fp4_hid.c`): the pointer is captured inside the phone frame so it never escapes while steering the real Android cursor (left-click/drag, right-click = Back, middle-click = Home, scroll wheel) and full keyboard input. Press **Control+Option** (macOS) or **Ctrl+Alt** (Linux) — or switch windows — to release the pointer, click the screen to capture it again, or switch back to **Touchscreen (simulated finger)** at any time.
+- **Shared Wi-Fi and virtual LTE modem.** Unmodified Android 15 sees a virtual LTE cell tower (3GPP test PLMN `001-01`, 4 bars) with the official 3GPP/GSMA test IMEI (`004999010640000`, never a real device identity) so telephony-dependent apps such as My Fairphone work without crashing. Turning Wi-Fi on in Android Settings discovers a single open network, **`Fairphone Wi-Fi`**, bridged directly to your computer's internet connection via QEMU user-mode NAT (`libslirp`, enabled automatically by `Fairphone 4.app` and `tests/fp4_android.py`).
+- **Speed mode (macOS).** On Apple M3 or later Macs, 64-bit Android code runs natively through Hypervisor.framework (`FP4_M4=1`, bringing cold boot from ~7 minutes down to ~1.5–2 minutes). Use **Speed** in the `⋯` menu (or `FP4_M4=0`) to switch to software-only TCG emulation.
+
 ### In a web browser
 
 ```
@@ -126,6 +157,9 @@ It prints the address to open. `<disk.qcow2>` keeps the phone's state; the first
 | `tests/fp4_xbl.py <firmware folder>` | The second phone's own firmware runs: XBL, the power processor's program, TrustZone, the hypervisor and UEFI, up to the first line of ABL |
 | `tests/fp4_fastboot.py <firmware folder>` | The second phone's own Fastboot answers on USB, says that it is locked, refuses to erase, write and unlock, and is still locked at the next start |
 | `tests/fp4_recovery.py <firmware folder>` | The second phone's own Recovery starts, shows its screen and obeys the keys; the kernel sees a finger |
+| `tests/fp4_android.py <firmware folder> <prepared folder>` | The second phone's own Android starts from unchanged partitions, on encrypted storage, and `adb shell` works on it. The first run prepares the phone, which takes 15 minutes and 10 GB |
+| `tests/a6xx.py <qemu build folder>` (no firmware needed) | The second phone's GPU model: number formats, shader instructions, textures, the internal memory and drawing |
+| `tests/m4test.py` (no firmware needed, Apple M3+) | 64-bit EL1/EL0 Hypervisor.framework execution alongside TCG on 8 cores |
 | `tests/twrp.py <wt.img> <twrp.img>` | Flash TWRP, then screen, touch, ADB, clock, battery, temperatures, every sensor, notification light, saving and resuming, restarts (2 to 4 minutes) |
 | `tests/android.py [--full] <wt.img> <twrp.img> [result.qcow2]` | `adb shell` on Xiaomi's original Android, its services and sensors, unplugging the cable (1 to 3 minutes); `--full` waits until Android has started completely, looks for the setup assistant on the screen and asks the graphics driver for failures (about 15 minutes) |
 | `tests/alarm.c` | Real-time clock alarm; build it static for Arm and run it in TWRP |
@@ -185,7 +219,7 @@ A factory system does not offer ADB: its owner has to switch on "USB debugging" 
 | Fuses, DDR controller, random numbers, watchdog | `msm8916_regs.c`; as far as the firmware needs |
 | Video codec, modem, Wi-Fi, Bluetooth, GPS, audio, cameras | Not modelled; see below how Android copes |
 
-`patches/` changes QEMU itself: block transfers of the SD bus in batches (speed), one eMMC sleep state that made QEMU abort, the GIC's wake outputs, SEV instructions that woke every CPU (speed; Android's services failed to start in time without it), TLB flushes that woke idle CPUs (speed), TLB flushes of a page that stopped every CPU although no other one had used it (speed), the lock that all cores and devices share, which system calls, page faults and clock reads no longer take (speed), and interrupt masking and jumps between translated blocks, which did more work than needed (speed), multi-block transfers, which moved one byte at a time and asked for each whether the eMMC was still there (speed), TLB flushes for all cores, which stopped everybody instead of waiting only for the cores concerned (speed), the extended power states of PSCI (Fairphone 4), the UFS boot units, serial number and replay-protected memory (Fairphone 4), requests to encrypt, which were stored unencrypted (Fairphone 4), a bit that says how cores are numbered (Fairphone 4), address translations that programs use for a moment after they took them out of the table (Fairphone 4), a clock that a device can put forward and that then loses its lead, and the eMMC's reliable writes, which were limited to one sector: Linux then completed a page in parts, and ext4 of this kernel waits forever for such a page.
+`patches/` changes QEMU itself: block transfers of the SD bus in batches (speed), one eMMC sleep state that made QEMU abort, the GIC's wake outputs, SEV instructions that woke every CPU (speed; Android's services failed to start in time without it), TLB flushes that woke idle CPUs (speed), TLB flushes of a page that stopped every CPU although no other one had used it (speed), the lock that all cores and devices share, which system calls, page faults and clock reads no longer take (speed), and interrupt masking and jumps between translated blocks, which did more work than needed (speed), multi-block transfers, which moved one byte at a time and asked for each whether the eMMC was still there (speed), TLB flushes for all cores, which stopped everybody instead of waiting only for the cores concerned (speed), the extended power states of PSCI (Fairphone 4), the UFS boot units, serial number and replay-protected memory (Fairphone 4), a way for a controller to encrypt what the UFS storage reads and writes (Fairphone 4), a bit that says how cores are numbered (Fairphone 4), address translations that programs use for a moment after they took them out of the table (Fairphone 4), a clock that can run slower than the real one (Fairphone 4), the GICv3's request to wake cores that are marked as asleep (Fairphone 4), large pages and TLB flushes for other cores, which cost more than the work itself (speed), a clock that stands still while a Mac sleeps, the virtual half of the memory-mapped timer (Fairphone 4), a protection of translated code on Macs that was switched although it was right already (speed), a clock that a device can put forward and that then loses its lead, and the eMMC's reliable writes, which were limited to one sector: Linux then completed a page in parts, and ext4 of this kernel waits forever for such a page.
 
 `firmware/stub.c` is a small guest program that stands in for SBL1 and TrustZone when `aboot` or Little Kernel is started alone. `firmware/pbl` stands in for the boot ROM, which cannot be obtained: it reads SBL1 from the eMMC and passes on the data SBL1 expects.
 
@@ -236,4 +270,6 @@ Registers were taken from the Little Kernel, U-Boot and Linux drivers, from Arm'
 
 ## License
 
-GPL-2.0-or-later for the files of this repository, see [LICENSE](../LICENSE). `patches/` changes files of QEMU, which keep the license they have there; QEMU as a whole is under GPL version 2.
+GPL-2.0-or-later for the code files of this repository, see [LICENSE](../LICENSE). `patches/` changes files of QEMU, which keep the license they have there; QEMU as a whole is under GPL version 2.
+
+`gui/fp4_frame.png` is adapted from *Flat UI Grey (51536052830).png* by Fairphone on Wikimedia Commons (`https://commons.wikimedia.org/wiki/File:Flat_UI_Grey_(51536052830).png`), cropped to the front view with a transparent display cutout, and is licensed under [Creative Commons Attribution-ShareAlike 2.0 Generic (CC BY-SA 2.0)](https://creativecommons.org/licenses/by-sa/2.0/); see [gui/fp4_frame.png.license](gui/fp4_frame.png.license).

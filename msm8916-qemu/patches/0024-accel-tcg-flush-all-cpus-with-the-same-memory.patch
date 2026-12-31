@@ -1,0 +1,31 @@
+accel/tcg: flush the TLBs of all CPUs that have the same memory
+
+Invalidations for all CPUs left out those of other clusters, to spare the
+Cortex-M3 of a phone's power manager. But QEMU also wants a cluster for each
+type of CPU, so the big and the little cores of a phone are in different ones,
+and did not see each other's invalidations at all. A process that moved from
+one to the other could go on with pages that it did not have any more: Android's
+init lost what it wrote to its stack after a fork, and stopped with "stack
+corruption detected".
+
+Leave out the CPUs that have another view of the memory instead.
+
+--- a/accel/tcg/cputlb.c
++++ b/accel/tcg/cputlb.c
+@@ -327,12 +327,13 @@
+ }
+ 
+ /*
+- * CPUs of another cluster have their own address space and translations.
+- * Without clusters all CPUs have the same index.
++ * CPUs with another view of the memory, like the microcontrollers in a phone,
++ * have their own translations. The cluster does not tell: big and little cores
++ * are in different ones, because their types differ, and share all of this.
+  */
+ static bool flush_reaches(CPUState *src, CPUState *dst)
+ {
+-    return dst != src && dst->cluster_index == src->cluster_index;
++    return dst != src && dst->memory == src->memory;
+ }
+ 
+ /*

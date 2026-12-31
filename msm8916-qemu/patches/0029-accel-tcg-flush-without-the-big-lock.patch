@@ -1,0 +1,115 @@
+accel/tcg: flush the TLB for another CPU without the big lock
+
+When a CPU invalidates a translation for all of them, each of the others leaves
+the code that it executes, flushes its TLB, and goes on. On the way it took the
+lock that all CPUs and devices share, twice, although a flush does not need it.
+With eight busy cores they mostly waited for each other there: 40% of their time
+while Android starts.
+
+Mark this work, and do it between two calls of cpu_exec() if there is nothing
+else to do. All other reasons to leave cpu_exec() take the same way as before.
+
+--- a/accel/tcg/tcg-accel-ops-mttcg.c
++++ b/accel/tcg/tcg-accel-ops-mttcg.c
+@@ -63,6 +63,21 @@
+  * current CPUState for a given thread.
+  */
+ 
++/*
++ * Called without the BQL after cpu_exec() was asked to return. Does the work
++ * in the queue as long as that does not need the BQL. Returns whether the CPU
++ * can go on at once; if not, qemu_process_cpu_events() looks at everything.
++ */
++static bool mttcg_only_flushes(CPUState *cpu)
++{
++    /* Before looking for the reasons, like qemu_process_cpu_events() */
++    qatomic_set(&cpu->exit_request, false);
++    qatomic_set_mb(&cpu->thread_kicked, false);
++    return process_queued_cpu_work_without_bql(cpu) &&
++           !qatomic_read(&cpu->stop) && !qatomic_read(&cpu->stopped) &&
++           !qatomic_read(&cpu->unplug) && !qatomic_read(&cpu->halted);
++}
++
+ static void *mttcg_cpu_thread_fn(void *arg)
+ {
+     MttcgForceRcuNotifier force_rcu;
+@@ -93,7 +108,9 @@
+             int excp;
+ 
+             bql_unlock();
+-            excp = tcg_cpu_exec(cpu);
++            do {
++                excp = tcg_cpu_exec(cpu);
++            } while (excp == EXCP_INTERRUPT && mttcg_only_flushes(cpu));
+             bql_lock();
+             switch (excp) {
+             case EXCP_DEBUG:
+--- a/cpu-common.c
++++ b/cpu-common.c
+@@ -128,6 +128,7 @@
+     run_on_cpu_func func;
+     run_on_cpu_data data;
+     bool free, exclusive, after_others, done;
++    bool without_bql;           /* Does not need it, and is freed */
+ };
+ 
+ static void queue_work_unkicked(CPUState *cpu, struct qemu_work_item *wi)
+@@ -192,6 +193,7 @@
+     wi->func = func;
+     wi->data = data;
+     wi->free = true;
++    wi->without_bql = true;
+ 
+     queue_work_unkicked(cpu, wi);
+ }
+@@ -367,6 +369,7 @@
+     wi->data = data;
+     wi->free = true;
+     wi->after_others = true;
++    wi->without_bql = true;
+ 
+     queue_work_on_cpu(cpu, wi);
+ }
+@@ -413,6 +416,24 @@
+             g_free(wi);
+         }
+     }
++}
++
++bool process_queued_cpu_work_without_bql(CPUState *cpu)
++{
++    struct qemu_work_item *wi;
++
++    QEMU_LOCK_GUARD(&cpu->work_mutex);
++    while ((wi = QSIMPLEQ_FIRST(&cpu->work_list)) && wi->without_bql) {
++        QSIMPLEQ_REMOVE_HEAD(&cpu->work_list, node);
++        qemu_mutex_unlock(&cpu->work_mutex);
++        if (wi->after_others) {
++            wait_for_others(cpu);
++        }
++        wi->func(cpu, wi->data);
++        g_free(wi);
++        qemu_mutex_lock(&cpu->work_mutex);
++    }
++    return !wi;
+ }
+ 
+ void process_queued_cpu_work(CPUState *cpu)
+--- a/include/hw/core/cpu.h
++++ b/include/hw/core/cpu.h
+@@ -1157,6 +1157,15 @@
+ void process_queued_cpu_work(CPUState *cpu);
+ 
+ /**
++ * process_queued_cpu_work_without_bql() - process what does not need the BQL
++ * @cpu: The CPU which work queue to process.
++ *
++ * Called without the BQL, by the thread of @cpu, outside of cpu_exec(). Stops at
++ * the first item that needs the BQL. Returns whether the queue is empty.
++ */
++bool process_queued_cpu_work_without_bql(CPUState *cpu);
++
++/**
+  * cpu_exec_start:
+  * @cpu: The CPU for the current thread.
+  *

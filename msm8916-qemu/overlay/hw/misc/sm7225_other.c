@@ -36,6 +36,7 @@ typedef struct OtherRule {
     uint32_t when;
     uint32_t unless;
     bool random;
+    bool pll;
 } OtherRule;
 
 #define CPR_STEP            40u
@@ -72,6 +73,34 @@ static const OtherRule other_rules[] = {
     { 0x18323700, BIT(31), UINT32_MAX },
     { 0x18325700, BIT(31), UINT32_MAX },
     { 0x18325f00, BIT(31), UINT32_MAX },
+    /*
+     * Audio processor: a clock that is off until bit 0 turns it on, another
+     * whose new setting is in use at once, and power, on unless bit 0 is set
+     * (QHEE turns it off when the processor does not answer)
+     */
+    { 0x03c00000, BIT(31), UINT32_MAX, .unless = BIT(0) },
+    { 0x0391d000, .and = ~1 },
+    { 0x03389090, BIT(31), UINT32_MAX, .unless = BIT(0) },
+    { 0x03396090, BIT(31), UINT32_MAX, .unless = BIT(0) },
+    { 0x0339609c, BIT(0), UINT32_MAX },
+    /* Its bus and that of the compute processor have come to rest */
+    { 0x01f62004, BIT(0), UINT32_MAX },
+    { 0x01f74004, BIT(0), UINT32_MAX },
+    /* So have those of the modem. Without this, TrustZone stops for good */
+    { 0x01f63004, BIT(0), UINT32_MAX },
+    { 0x01f63010, BIT(0), UINT32_MAX },
+    { 0x01f64014, BIT(0), UINT32_MAX },
+    { 0x01f64020, BIT(0), UINT32_MAX },
+    /*
+     * The modem's clock request is accepted, and its first program has been
+     * started. It does not run, so Linux waits for it in vain, and turns it
+     * off again. If it could not even be started, QHEE would stop for good.
+     */
+    { 0x01f63040, BIT(0), UINT32_MAX },
+    { 0x04080408, BIT(0), UINT32_MAX },
+    /*
+     * Network accelerator (IPA): handled by qcom_ipa.c at 0x01e00000..0x01e84000.
+     */
     /* Power of the neural network unit: on, unless bit 0 turns it off */
     { 0x09981004, BIT(31), UINT32_MAX, .unless = BIT(0) },
     /* Which cores the chip has: TrustZone only starts these */
@@ -79,14 +108,13 @@ static const OtherRule other_rules[] = {
     /* Version of the camera, "Titan 170", and of its bus */
     { 0x0ac40000, 0x00010700, UINT32_MAX },
     { 0x0ac40004, 0x20000000, UINT32_MAX },
-    /* Encryption engine of the storage: version 3.1, whose number is a guess */
-    { 0x01d90008, 0x03010000, UINT32_MAX },
+    /* What it has: one unit that improves pictures (IPE), not two (bit 13) */
+    { 0x0ac40008, BIT(12), UINT32_MAX },
     /* Units that can say that they need much current: all of them. A guess. */
     { 0x01fed010, UINT32_MAX, UINT32_MAX },
     /* More that XBL waits for as it sets up clocks. What they are is not known */
     { 0x00ff0040, BIT(7), UINT32_MAX },
     { 0x088e7040, BIT(7), UINT32_MAX },
-    { 0x03c00000, BIT(31), UINT32_MAX },
     { 0x03c00028, BIT(0), UINT32_MAX },
     /* PHY of the USB port: its PLL is locked, for UEFI */
     { 0x088e32a0, BIT(0), UINT32_MAX },
@@ -211,6 +239,8 @@ static const uint8_t maker_hash[] = {
  */
 #define CLOCK_PLL_ON        BIT(2)      /* Out of reset */
 #define CLOCK_PLL_LOCKED    (BIT(31) | BIT(30))
+#define CLOCK_PLL_UPDATE    BIT(22)     /* Take over another rate */
+#define CLOCK_PLL_UPDATED   BIT(29)
 #define CLOCK_UPDATE        1u
 #define CLOCK_ENABLE        BIT(0)
 #define CLOCK_OFF           BIT(31)
@@ -449,6 +479,9 @@ static uint32_t other_word(Sm7225OtherState *s, uint32_t addr)
         } else if ((val & rule->when) == rule->when) {
             val = (val & rule->and) | rule->or;
         }
+        if (rule->pll && (val & CLOCK_PLL_UPDATE)) {
+            val |= CLOCK_PLL_UPDATED;
+        }
     }
     return val | GPOINTER_TO_UINT(g_hash_table_lookup(s->fuses,
                                                       GUINT_TO_POINTER(addr)));
@@ -673,6 +706,8 @@ static void memory_clock_write(Sm7225OtherState *s, uint32_t addr, uint32_t val)
 
 /* XBL's security part clears this to let the always-on processor run */
 #define AOP_RESET           0x0c2f002c
+/* TrustZone polls this right after starting the modem's first program */
+#define MODEM_BOOT_STATUS   0x04080408
 
 /*
  * The cores. TrustZone starts the others like the hardware would: it says
@@ -718,6 +753,9 @@ static uint64_t other_read(void *opaque, hwaddr addr, unsigned size)
         val = pimem_end(s);
     } else if (!memory_phy_read(s, addr & ~3, &val)) {
         val = other_word(s, addr & ~3);
+    }
+    if ((addr & ~3) == MODEM_BOOT_STATUS) {
+        qemu_irq_pulse(s->modem_start);
     }
     val = extract32(val, (addr & 3) * 8, size * 8);
 
@@ -769,7 +807,7 @@ static void other_add_clocks(Sm7225OtherState *s, int n)
     for (int i = 0; i < c->num_plls; i++) {
         other_add_rule(s, &(OtherRule) { c->base + c->plls[i],
                                          CLOCK_PLL_LOCKED, UINT32_MAX,
-                                         .when = CLOCK_PLL_ON });
+                                         .when = CLOCK_PLL_ON, .pll = true });
     }
     for (int i = 0; i < c->num_domains; i++) {
         other_add_rule(s, &(OtherRule) { c->base + c->domains[i], DOMAIN_ON,
@@ -922,6 +960,7 @@ static void other_init(Object *obj)
                           SM7225_OTHER_SIZE);
     sysbus_init_mmio(SYS_BUS_DEVICE(obj), &s->iomem);
     qdev_init_gpio_out_named(DEVICE(obj), &s->aop_start, "aop-start", 1);
+    qdev_init_gpio_out_named(DEVICE(obj), &s->modem_start, "modem-start", 1);
     qdev_init_gpio_out_named(DEVICE(obj), &s->memory_done, "memory-done", 1);
     qdev_init_gpio_out_named(DEVICE(obj), s->core_on, "core-on",
                              SM7225_NUM_CORES);
