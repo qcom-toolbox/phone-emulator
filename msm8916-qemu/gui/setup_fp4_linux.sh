@@ -1,5 +1,6 @@
 #!/bin/bash
-# One-command setup for the emulated Fairphone 4 on Linux.
+# One-command setup for the emulated Fairphone 4 on Linux, also in WSL: there
+# "Fairphone 4 Setup.exe" (see build_setup.py) then adds the Windows program.
 #
 # Usage: bash gui/setup_fp4_linux.sh [--uninstall] [--qemu <dir>] [--work <dir>] [<firmware>]
 #
@@ -27,11 +28,14 @@ while [ $# -gt 0 ]; do
     --work) work_dir=$2; shift 2 ;;
     --uninstall) uninstall=1; shift ;;
     -h|--help)
-        sed -n '2,10p' "$0" | sed 's/^# \{0,1\}//'
+        sed -n '2,11p' "$0" | sed 's/^# \{0,1\}//'
         exit 0 ;;
     *) firmware=$1; shift ;;
     esac
 done
+
+wsl=0
+if grep -qi microsoft /proc/version 2>/dev/null; then wsl=1; fi
 
 die() { printf '\n%s\n' "$*" >&2; exit 1; }
 
@@ -52,9 +56,16 @@ complete() {
     done
     command -v aarch64-linux-gnu-gcc >/dev/null || command -v aarch64-elf-gcc >/dev/null || return 1
     pkg-config --exists glib-2.0 gmodule-export-2.0 pixman-1 zlib slirp || return 1
-    python3 -c 'import sys, tkinter
-from PIL import ImageTk
-sys.exit(sys.version_info < (3, 9))' 2>/dev/null
+    # For the phone's graphics on this computer's graphics card
+    printf '#include <EGL/egl.h>\n#include <GL/glcorearb.h>\n' |
+        gcc -E - >/dev/null 2>&1 || return 1
+    # In WSL the window belongs to Windows
+    python3 -c 'import sys
+from PIL import Image
+if not int(sys.argv[1]):
+    import tkinter
+    from PIL import ImageTk
+sys.exit(sys.version_info < (3, 9))' "$wsl" 2>/dev/null
 }
 
 root_cmd() {
@@ -69,25 +80,29 @@ if ! complete; then
     if command -v pacman-conf >/dev/null; then
         install=(pacman -S --needed)
         list=(base-devel git ninja glib2-devel pixman zlib dtc libslirp aarch64-linux-gnu-gcc
+              libglvnd mesa
               python tk python-pillow android-tools)
     elif command -v dnf >/dev/null; then
         install=(dnf install)
         list=(git gcc make ninja-build pkgconf-pkg-config glib2-devel pixman-devel
               zlib-devel libfdt-devel libslirp-devel gcc-aarch64-linux-gnu python3 python3-tkinter
+              libglvnd-devel mesa-libEGL mesa-dri-drivers
               python3-pillow python3-pillow-tk android-tools)
     elif command -v zypper >/dev/null; then
         install=(zypper install)
         list=(git gcc make ninja pkgconf-pkg-config glib2-devel libpixman-1-0-devel
               zlib-devel libfdt-devel libslirp-devel cross-aarch64-gcc13 python3 python3-tk
+              libglvnd-devel Mesa-libEGL1 Mesa-dri
               python3-Pillow python3-Pillow-tk android-tools)
     elif command -v apt-get >/dev/null; then
         install=(apt-get install)
         list=(git gcc make ninja-build pkg-config libglib2.0-dev libpixman-1-dev
               zlib1g-dev libfdt-dev libslirp-dev gcc-aarch64-linux-gnu python3 python3-venv
+              libegl-dev libgl-dev libegl1 libgl1-mesa-dri
               python3-tk python3-pil python3-pil.imagetk adb fastboot)
     else
         die "Unknown package manager. Install: git, gcc, make, ninja, pkg-config,
-glib2/pixman/zlib/libfdt dev headers, gcc-aarch64-linux-gnu, python3 with Tk
+glib2/pixman/zlib/libfdt/slirp/EGL/OpenGL dev headers, gcc-aarch64-linux-gnu, python3 with Tk
 and Pillow (ImageTk), adb and fastboot — then run this script again."
     fi
     printf 'Fairphone 4 Setup needs these packages:\n\n  %s\n\n' "${list[*]}"
@@ -174,4 +189,7 @@ EOF
 
 echo
 echo "Fairphone 4 is ready."
+if [ "$wsl" -eq 1 ]; then
+    echo "On Windows, install its program with \"Fairphone 4 Setup.exe\"."
+fi
 echo "Start it from your application menu or run: $cmd_path"

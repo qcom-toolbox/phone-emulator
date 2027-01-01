@@ -1,5 +1,6 @@
 // The two Windows programs: they find Python and run the app or its setup.
-// Compiled by build_setup.py; SETUP has all files inside.
+// Compiled by build_setup.py; SETUP has all files inside, FP4 is for the
+// Fairphone 4 instead of the Redmi 2.
 using System;
 using System.Diagnostics;
 using System.IO;
@@ -7,11 +8,19 @@ using System.Reflection;
 using System.Windows.Forms;
 using Microsoft.Win32;
 
-[assembly: AssemblyTitle("Xiaomi Redmi 2 (emulated)")]
-[assembly: AssemblyProduct("Xiaomi Redmi 2 (emulated)")]
+[assembly: AssemblyTitle(Stub.Name + " (emulated)")]
+[assembly: AssemblyProduct(Stub.Name + " (emulated)")]
 
 static class Stub
 {
+#if FP4
+    public const string Name = "Fairphone 4";
+    const string App = @"gui\fp4_app.pyw", Setup = @"gui\fp4_setup.pyw";
+#else
+    public const string Name = "Xiaomi Redmi 2";
+    const string App = @"gui\phone_app.pyw", Setup = @"gui\setup.pyw";
+#endif
+
     static string FindPython(string here)
     {
         string note = Path.Combine(here, "python.txt"), best = null;
@@ -58,7 +67,7 @@ static class Stub
             if (MessageBox.Show(
                     "This needs Python, which is not on this computer yet. " +
                     "Open its download page?\n\nInstall it, then start this " +
-                    "program again.", "Xiaomi Redmi 2",
+                    "program again.", Name,
                     MessageBoxButtons.YesNo, MessageBoxIcon.Information) ==
                 DialogResult.Yes)
                 Process.Start("https://www.python.org/downloads/windows/");
@@ -67,7 +76,8 @@ static class Stub
         try {
 #if SETUP
             temp = Path.Combine(Path.GetTempPath(),
-                                "Redmi2Setup-" + Guid.NewGuid());
+                                Name.Replace(" ", "") + "Setup-" +
+                                Guid.NewGuid());
             Assembly me = Assembly.GetExecutingAssembly();
             foreach (string name in me.GetManifestResourceNames()) {
                 string path = Path.Combine(temp, name.Replace('/', '\\'));
@@ -76,9 +86,9 @@ static class Stub
                 using (FileStream to = File.Create(path))
                     from.CopyTo(to);
             }
-            script = Path.Combine(temp, @"gui\setup.pyw");
+            script = Path.Combine(temp, Setup);
 #else
-            script = Path.Combine(here, @"gui\phone_app.pyw");
+            script = Path.Combine(here, App);
 #endif
             string line = Quote(script);
             foreach (string arg in args)
@@ -93,7 +103,7 @@ static class Stub
                 return p.ExitCode;
             }
         } catch (Exception e) {
-            MessageBox.Show(e.Message, "Xiaomi Redmi 2",
+            MessageBox.Show(e.Message, Name,
                             MessageBoxButtons.OK, MessageBoxIcon.Error);
             return 1;
         } finally {

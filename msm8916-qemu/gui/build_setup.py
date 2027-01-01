@@ -1,6 +1,6 @@
-"""Make "Redmi 2 Setup.exe", one file that installs the app.
+"""Make "Redmi 2 Setup.exe" or "Fairphone 4 Setup.exe": it installs the app.
 
-Usage: python build_setup.py [output folder]
+Usage: python build_setup.py [--fairphone] [output folder]
 
 Uses the C# compiler that is part of Windows, and Pillow for the icon.
 """
@@ -30,14 +30,20 @@ def compile_stub(out, icon, *more):
 
 
 def main():
-    out = os.path.join(os.path.abspath(sys.argv[1] if len(sys.argv) > 1
-                                       else ROOT), "Redmi 2 Setup.exe")
-    setup = load("setup")
+    args = sys.argv[1:]
+    fairphone = "--fairphone" in args
+    if fairphone:
+        args.remove("--fairphone")
+    setup = load("fp4_setup" if fairphone else "setup")
+    app = load("fp4_app" if fairphone else "phone_app")
+    flags = ["/define:FP4"] if fairphone else []
+    out = os.path.join(os.path.abspath(args[0] if args else ROOT),
+                       setup.EXE.replace(".exe", " Setup.exe"))
     with tempfile.TemporaryDirectory() as tmp:
         icon, exe = os.path.join(tmp, "icon.ico"), os.path.join(tmp, setup.EXE)
-        load("phone_app").draw_icon(256).save(icon, sizes=[
+        app.draw_icon(256).save(icon, sizes=[
             (n, n) for n in (16, 20, 24, 32, 40, 48, 64, 128, 256)])
-        compile_stub(exe, icon)
+        compile_stub(exe, icon, *flags)
         files = {name: os.path.join(ROOT, name) for name in setup.FILES}
         files[setup.EXE] = exe
         for name, path in files.items():
@@ -45,7 +51,7 @@ def main():
                 with open(path, "rb") as f:     # WSL needs Linux line ends
                     if b"\r" in f.read():
                         sys.exit(f"{name} has Windows line ends")
-        compile_stub(out, icon, "/define:SETUP", *(
+        compile_stub(out, icon, "/define:SETUP", *flags, *(
             f"/resource:{path},{name}" for name, path in files.items()))
     print(out)
 

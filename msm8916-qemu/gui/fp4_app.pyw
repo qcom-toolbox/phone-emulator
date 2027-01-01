@@ -1,9 +1,10 @@
 """The emulated Fairphone 4 as a program: a window shaped like the phone.
 
-Usage: python3 fp4_app.pyw [--port 8936] [folder]
+Usage: python3 fp4_app.pyw [--port 8936] [--distro Ubuntu] [folder]
 
 <folder> is one that tests/fp4_android.py has prepared. Runs directly on macOS
-and Linux; for the rest see phone_app.pyw, whose window this is.
+and Linux. On Windows the folder is one inside WSL, where the emulator runs.
+For the rest see phone_app.pyw, whose window this is.
 Closing the window lets Android switch the phone off.
 """
 import argparse, importlib.machinery, importlib.util, math, os, sys, time
@@ -19,7 +20,7 @@ app = importlib.util.module_from_spec(
 loader.exec_module(app)
 
 app.TITLE = "Fairphone 4"
-FOLDER = "~/msm8916-qemu/work-fp4"
+DISK = "~/msm8916-qemu/work-fp4"
 FRAME_PATH = os.path.join(HERE, "fp4_frame.png")
 # Real Fairphone 4 front frame (162 x 75.5 mm, 6.3" 1080x2340 display),
 # measured in thousandths of the frame's height. SCREEN extends slightly
@@ -63,8 +64,27 @@ HID_KEYS = {
 }
 
 
+def draw_icon(size):
+    """The phone's front with a dark screen, in a square"""
+    big = app.Image.new("RGBA", (256, 256))
+    frame = app.Image.open(FRAME_PATH).convert("RGBA")
+    w, h = round(frame.width * 230 / frame.height), 230
+    x, y = (256 - w) // 2, (256 - h) // 2
+    app.ImageDraw.Draw(big).rounded_rectangle(
+        (x + w * 0.04, y + h * 0.03, x + w * 0.96, y + h * 0.97), w * 0.1,
+        "#121518")
+    big.alpha_composite(frame.resize((w, h), app.Image.LANCZOS), (x, y))
+    return big.resize((size, size), app.Image.LANCZOS)
+
+
+app.draw_icon = draw_icon
+
+
 class Backend(app.Backend):
     program = "fp4_gui.py"
+    file = "/ready"
+    machine = "fairphone4"
+    compiler, package = "aarch64-linux-gnu-gcc", "gcc-aarch64-linux-gnu"
 
 
 class App(app.App):
@@ -636,13 +656,13 @@ class App(app.App):
 def main():
     ap = argparse.ArgumentParser(description=__doc__.split("\n")[0])
     ap.add_argument("--port", type=int, default=8936)
-    ap.add_argument("folder", nargs="?", default=FOLDER)
+    ap.add_argument("--distro", default="Ubuntu")
+    ap.add_argument("folder", nargs="?", default=DISK)
     args = ap.parse_args()
     if not app.only_one(args.port):
         return
-    if app.MAC:
-        app.mac.prepare(app.TITLE)
-    backend = Backend(args.port, "", args.folder)
+    app.prepare("sm7225.fairphone4")
+    backend = Backend(args.port, args.distro, args.folder)
     try:
         backend.connect()
     except RuntimeError as error:

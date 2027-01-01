@@ -11,7 +11,7 @@ import argparse, ctypes, importlib.machinery, importlib.util, os, queue
 import shutil, subprocess, sys, threading, tkinter as tk, winreg
 from tkinter import ttk
 
-NAME = "Xiaomi Redmi 2"
+NAME, APP, PORT = "Xiaomi Redmi 2", "phone_app", 8916
 SOURCE = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 TARGET = os.path.join(os.environ["LOCALAPPDATA"], "Programs", "Redmi2")
 FILES = ["gui/phone_app.pyw", "gui/phone_gui.py", "gui/usb_link.py",
@@ -19,7 +19,7 @@ FILES = ["gui/phone_app.pyw", "gui/phone_gui.py", "gui/usb_link.py",
          "gui/setup.pyw", "tests/phone.py", "firmware/pbl/build.sh",
          "firmware/pbl/pbl.c", "firmware/pbl/pbl.ld", "firmware/pbl/start.S",
          "Redmi 2.exe"]
-EXE = "Redmi 2.exe"
+EXE, SETUP = "Redmi 2.exe", r"gui\setup.pyw"
 NOTE = "python.txt"           # Which Python the program uses
 PLACES = ["Desktop", "Programs"]
 KEY = r"Software\Microsoft\Windows\CurrentVersion\Uninstall\Redmi2Emulator"
@@ -54,10 +54,10 @@ def links(exe, places, **values):
 
 
 def load_app():
-    path = os.path.join(SOURCE, "gui", "phone_app.pyw")
-    loader = importlib.machinery.SourceFileLoader("phone_app", path)
+    path = os.path.join(SOURCE, "gui", APP + ".pyw")
+    loader = importlib.machinery.SourceFileLoader(APP, path)
     module = importlib.util.module_from_spec(
-        importlib.util.spec_from_loader("phone_app", loader))
+        importlib.util.spec_from_loader(APP, loader))
     sys.dont_write_bytecode = True
     loader.exec_module(module)
     return module
@@ -67,7 +67,7 @@ def running():
     """The app holds a mutex for each open phone, see only_one() there"""
     kernel = ctypes.windll.kernel32
     kernel.OpenMutexW.restype = ctypes.c_void_p
-    for port in range(8916, 8916 + 500, 10):
+    for port in range(PORT, PORT + 500, 10):
         handle = kernel.OpenMutexW(0x00100000, False, f"msm8916.redmi2.{port}")
         if handle:
             kernel.CloseHandle(ctypes.c_void_p(handle))
@@ -94,7 +94,7 @@ def problems(distro):
     if not pillow():
         return None                     # The app cannot be loaded without
     app = load_app()
-    return app.Backend(8916, distro, app.DISK).missing()
+    return app.Backend(PORT, distro, app.DISK).missing()
 
 
 def install(target, distro, places, say):
@@ -129,7 +129,7 @@ def install(target, distro, places, say):
                 ("DisplayName", NAME + " (emulated)"), ("DisplayIcon", exe),
                 ("InstallLocation", target),
                 ("UninstallString",
-                 f'"{folder}\\pythonw.exe" "{target}\\gui\\setup.pyw" '
+                 f'"{folder}\\pythonw.exe" "{target}\\{SETUP}" '
                  f'--uninstall --target "{target}"')):
             winreg.SetValueEx(key, name, 0, winreg.REG_SZ, value)
         for name in "NoModify", "NoRepair":
@@ -151,7 +151,8 @@ def uninstall(target, say):
         shutil.rmtree(os.path.join(target, name, "__pycache__"),
                       ignore_errors=True)
     os.chdir(os.path.dirname(target))
-    for name in "firmware/pbl", "firmware", "gui", "tests", "":
+    folders = {os.path.dirname(name) for name in FILES}
+    for name in [*sorted(folders - {""}), "firmware", ""]:
         try:
             os.rmdir(os.path.join(target, name))
         except OSError:

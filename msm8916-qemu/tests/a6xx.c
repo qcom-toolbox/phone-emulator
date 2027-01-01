@@ -10,6 +10,8 @@
 
 #include "qemu/osdep.h"
 #include <math.h>
+#include "qemu/error-report.h"
+#include "qemu/timer.h"
 #include "msm_a6xx_internal.h"
 #include "msm_a6xx_surface.c"
 #undef PLAIN
@@ -41,6 +43,42 @@ void qemu_log(const char *format, ...)
 uint8_t *a6xx_map(MsmA6xxGfx *gfx, uint64_t addr, bool write)
 {
     return mem + addr % MEMORY_SIZE;
+}
+
+#ifdef CONFIG_MSM_A6XX_GL
+#define REPORT(name)                                                           \
+    void name(const char *format, ...)                                         \
+    {                                                                          \
+        va_list args;                                                          \
+                                                                               \
+        va_start(args, format);                                                \
+        vprintf(format, args);                                                 \
+        va_end(args);                                                          \
+        puts("");                                                              \
+    }
+REPORT(info_report)
+REPORT(warn_report)
+REPORT(error_report)
+
+bool error_report_once_cond(bool *printed, const char *format, ...)
+{
+    puts(format);
+    return true;
+}
+
+int64_t qemu_clock_get_ns(QEMUClockType type)
+{
+    return 0;
+}
+#endif
+
+/* Brings to memory what a graphics card has drawn, if one is used */
+static void settle(void)
+{
+    if (g->metal) {
+        a6xx_metal_sync_all(g);
+        a6xx_metal_invalidate_textures(g);
+    }
 }
 
 static uint32_t F(float f)
@@ -418,6 +456,7 @@ static void test_instructions(void)
     EQ(R(2).u[0], F(3));
     EQ(R(3).u[0], F(9));
 }
+
 static uint32_t at(uint32_t base, uint32_t px, uint32_t y, bool tiled)
 {
     A6xxSurface s = {
@@ -428,11 +467,24 @@ static uint32_t at(uint32_t base, uint32_t px, uint32_t y, bool tiled)
     return ldl_le_p(mem + base + a6xx_offset(&s, px, y));
 }
 
+/* A graphics card may round a colour the other way */
+static bool same(uint32_t a, uint32_t b)
+{
+    for (int i = 0; i < 32; i += 8) {
+        if (abs((int)extract32(a, i, 8) - (int)extract32(b, i, 8)) >
+            (g->metal ? 1 : 0)) {
+            return false;
+        }
+    }
+    return true;
+}
+
 static void compare_pictures(int line, uint32_t a, uint32_t b, bool tiled)
 {
+    settle();
     for (int y = 0; y < SIZE; y++) {
         for (int px = 0; px < SIZE; px++) {
-            if (at(a, px, y, false) != at(b, px, y, tiled)) {
+            if (!same(at(a, px, y, false), at(b, px, y, tiled))) {
                 fail(line, "pixel", at(b, px, y, tiled), at(a, px, y, false));
                 return;
             }
@@ -616,6 +668,7 @@ static void test_drawing(void)
             regs[RB_RESOLVE_CLEAR_COLOR] = 0xff112233;
             regs[RB_RESOLVE_OPERATION] = RESOLVE_CLEAR | 0xf << 4;
             a6xx_resolve(g);
+            settle();
             EQ(ldl_le_p(g->gmem), 0xff112233);
             a6xx_draw(g, CP_DRAW_INDX_OFFSET, draw, 7);
             regs[RB_RESOLVE_OPERATION] = RESOLVE_STORE;
@@ -697,11 +750,13 @@ static void test_drawing(void)
         regs[TPL1_A2D_SRC_BASE] = 16 * MEMORY_SIZE;
         regs[TPL1_A2D_SRC_PITCH] = 32 * 4 * 4 / 64 << 9;
         /* The test's memory is not the internal one: put its content there */
+        settle();
         memcpy(mem, g->gmem, 0x1000);
         for (int i = 0; i < 32; i++) {
             memcpy(mem + i * 512, g->gmem + i * 512, 512);
         }
         a6xx_blit(g);
+        settle();
         for (int y = 0; y < 32; y++) {
             for (int px = 0; px < 32; px++) {
                 uint32_t a = at(0x60000, px, y, false) >> 24;
@@ -746,6 +801,213 @@ static void test_drawing(void)
     compare_pictures(__LINE__, 0x10000, 0x40000, false);
 }
 
+/*
+ * Two triangles that face different ways, with a stencil operation for each:
+ * a second picture is only drawn where the one in front was. Its shader
+ * branches on two conditions and has a loop.
+ */
+/* Shaders get the place of a pixel as an integer, in sixteenths */
+static void test_position(void)
+{
+    /* cov.u32f32 r0.z, r1.z; the same for r0.w, r1.w; mul.f both with c0.x */
+    static const uint64_t fs[] = {
+        0x200c400200000006ull, 0x200c400300000007ull,
+        0x4070000210000002ull, 0x4070000310000003ull,
+        MOV(4, 0), MOV(5, 0x3f800000), END,
+    };
+    static const uint32_t draw[] = { 4 | 1 << 10, 1, 6, 0, 0x3800, 0, 6 };
+    uint32_t inputs = regs[SP_REG_PROG_ID_2];
+
+    memcpy(mem + 0x6000, fs, sizeof(fs));
+    regs[SP_PS_BASE] = 0x6000;
+    regs[SP_REG_PROG_ID_2] = deposit32(inputs, 16, 8, 6);
+    g->consts[A6XX_FS][0] = F(1 / 16.0f / 32);
+    regs[RB_MRT(0)] = 0xf << 7;
+    regs[RB_RESOLVE_INFO] = 0x30 << 7;
+    regs[RB_RESOLVE_GMEM_BASE] = 0;
+    for (int card = 0; card < 2; card++) {
+        uint32_t base = card ? 0x20000 : 0x10000;
+
+        regs[RB_CNTL] = 1 | 2 << 8 | (card ? 0 : BUFFERS_IN_MEMORY << 22);
+        regs[RB_MRT(0) + MRT_BASE] = regs[RB_RESOLVE_BASE] = base;
+        a6xx_draw(g, CP_DRAW_INDX_OFFSET, draw, 7);
+        if (card) {
+            regs[RB_RESOLVE_OPERATION] = RESOLVE_STORE;
+            a6xx_resolve(g);
+        }
+        settle();
+        for (int i = 0; i < 32 * 32; i++) {
+            uint32_t want = lrintf((i % 32 + 0.5f) / 32 * 255) |
+                            lrintf((i / 32 + 0.5f) / 32 * 255) << 8 |
+                            0xffu << 24;
+
+            if (!same(at(base, i % 32, i / 32, false), want)) {
+                fail(__LINE__, "pixel", at(base, i % 32, i / 32, false), want);
+                break;
+            }
+        }
+    }
+    regs[SP_REG_PROG_ID_2] = inputs;
+}
+
+static void test_faces(void)
+{
+    /* (rpt2)bary.f r0.z, 0, r0.x; p0.x = 1; p0.y = 0; br.or !p0.x, !p0.y */
+    static const uint64_t fs[] = {
+        0x47308a0200002000ull, MOV(5, 0x3f800000), MOV(0xf8, 1), MOV(0xf9, 0),
+        0x00900000ull << 32 | 1ull << 37 | 1ull << 45 | 1ull << 46 | 2,
+        MOV(4, 0x3f000000),
+        /* A loop: p0.x = 0; br p0.x, +3; p0.x = 1; jump -2; r0.w = 0.5 */
+        MOV(0xf8, 0), 0x0080000000000003ull, MOV(0xf8, 1),
+        0x01000000fffffffeull, MOV(3, 0x3f000000), END,
+    };
+    static const uint16_t indices[] = { 0, 1, 2, 1, 2, 3 };
+    static const uint32_t draw[] = { 4 | 1 << 10, 1, 6, 0, 0x3800, 0, 6 };
+    uint32_t picture[2][32 * 32], front = 0, clear = 0;
+
+    memcpy(mem + 0x5000, fs, sizeof(fs));
+    memcpy(mem + 0x3800, indices, sizeof(indices));
+    regs[SP_PS_BASE] = 0x5000;
+    regs[GRAS_CL_VPORT] = regs[GRAS_CL_VPORT + 1] = F(16);
+    regs[GRAS_CL_VPORT + 2] = F(16);
+    regs[GRAS_CL_VPORT + 3] = F(-16);
+    regs[RB_RESOLVE_BIN] = 1 | 2 << 8;
+    regs[RB_WINDOW_OFFSET] = regs[RB_RESOLVE_WINDOW_OFFSET] = 0;
+    regs[GRAS_SC_WINDOW_SCISSOR] = regs[RB_RESOLVE_TL] = 0;
+    regs[GRAS_SC_WINDOW_SCISSOR + 1] = regs[RB_RESOLVE_BR] = 31 * 0x10001;
+    regs[RB_RESOLVE_GMEM_INFO] = 0;
+    regs[RB_RESOLVE_PITCH] = PITCH / 64;
+    regs[RB_DEPTH_BUFFER_INFO] = DEPTH_24_8;
+    regs[RB_DEPTH_GMEM_BASE] = 0x8000;
+    regs[RB_DEPTH_BUFFER_BASE] = 0x60000;
+    regs[RB_DEPTH_BUFFER_PITCH] = PITCH / 64;
+    regs[RB_DEPTH_CNTL] = 0;
+    regs[RB_STENCIL_MASK] = regs[RB_STENCIL_WRITE_MASK] = 0xffff;
+    regs[RB_STENCIL_REF_CNTL] = 5 | 9 << 8;
+
+    for (int card = 0; card < 2; card++) {
+        uint32_t base = card ? 0x20000 : 0x10000;
+
+        /* In memory the software draws */
+        regs[RB_CNTL] = 1 | 2 << 8 | (card ? 0 : BUFFERS_IN_MEMORY << 22);
+        regs[RB_MRT(0) + MRT_BASE] = base;
+        for (int y = 0; y < 32; y++) {
+            memset(mem + base + y * PITCH, 0, 32 * 4);
+            memset(mem + 0x60000 + y * PITCH, 0, 32 * 4);
+        }
+        if (card) {
+            regs[RB_RESOLVE_CLEAR_COLOR] = 0;
+            regs[RB_RESOLVE_OPERATION] = RESOLVE_CLEAR | 0xf << 4;
+            regs[RB_RESOLVE_INFO] = 0x30 << 7;
+            regs[RB_RESOLVE_GMEM_BASE] = 0;
+            a6xx_resolve(g);
+            regs[RB_RESOLVE_INFO] = A6XX_FMT_Z24S8 << 7;
+            regs[RB_RESOLVE_GMEM_BASE] = 0x8000;
+            a6xx_resolve(g);
+        }
+        /* Always, and the reference stays there: 5 in front, 9 behind */
+        regs[RB_MRT(0)] = 0;
+        regs[RB_STENCIL_CNTL] = STENCIL_ENABLE | STENCIL_ENABLE_BF |
+                                (7 | 2 << 6) << 8 | (7 | 2 << 6) << 20;
+        a6xx_draw(g, CP_DRAW_INDX_OFFSET, draw, 7);
+        if (card) {
+            /* Out to memory and in again, like for a second pass */
+            regs[RB_RESOLVE_INFO] = A6XX_FMT_Z24S8 << 7;
+            regs[RB_RESOLVE_GMEM_BASE] = 0x8000;
+            regs[RB_RESOLVE_BASE] = 0x60000;
+            regs[RB_RESOLVE_OPERATION] = RESOLVE_STORE;
+            a6xx_resolve(g);
+            settle();
+            EQ(at(0x60000, 1, 30, false) >> 24 != at(0x60000, 30, 1, false) >> 24,
+               1);
+            regs[RB_RESOLVE_OPERATION] = RESOLVE_CLEAR | 0xf << 4;
+            a6xx_resolve(g);
+            regs[RB_RESOLVE_OPERATION] = RESOLVE_LOAD;
+            a6xx_resolve(g);
+        }
+        /* Where it is 5, whatever the side */
+        regs[RB_MRT(0)] = 0xf << 7;
+        regs[RB_STENCIL_CNTL] = STENCIL_ENABLE | 2 << 8;
+        a6xx_draw(g, CP_DRAW_INDX_OFFSET, draw, 7);
+        if (card) {
+            regs[RB_RESOLVE_INFO] = 0x30 << 7;
+            regs[RB_RESOLVE_GMEM_BASE] = 0;
+            regs[RB_RESOLVE_BASE] = base;
+            regs[RB_RESOLVE_OPERATION] = RESOLVE_STORE;
+            a6xx_resolve(g);
+        }
+        settle();
+        for (int i = 0; i < 32 * 32; i++) {
+            picture[card][i] = at(base, i % 32, i / 32, false);
+        }
+    }
+    for (int i = 0; i < 32 * 32; i++) {
+        if (!same(picture[0][i], picture[1][i])) {
+            fail(__LINE__, "pixel", picture[1][i], picture[0][i]);
+            break;
+        }
+        front += picture[0][i] >> 24 == 255;
+        clear += !picture[0][i];
+    }
+    EQ(front > 400 && clear > 400, 1);
+
+    /*
+     * The same with four samples. The stencil goes to memory and comes back in
+     * the middle, which leaves one of them. Only the edge may differ a little.
+     */
+    regs[RB_DEST_MSAA_CNTL] = regs[RB_RAS_MSAA_CNTL] = 2;
+    regs[RB_BLEND_CNTL] = 0xffffu << 16;
+    regs[RB_RESOLVE_GMEM_INFO] = 2 << 3;
+    regs[RB_RESOLVE_INFO] = 0x30 << 7;
+    regs[RB_RESOLVE_GMEM_BASE] = 0;
+    regs[RB_RESOLVE_OPERATION] = RESOLVE_CLEAR | 0xf << 4;
+    a6xx_resolve(g);
+    regs[RB_RESOLVE_INFO] = A6XX_FMT_Z24S8 << 7;
+    regs[RB_RESOLVE_GMEM_BASE] = 0x8000;
+    a6xx_resolve(g);
+    regs[RB_MRT(0)] = 0;
+    regs[RB_STENCIL_CNTL] = STENCIL_ENABLE | STENCIL_ENABLE_BF |
+                            (7 | 2 << 6) << 8 | (7 | 2 << 6) << 20;
+    a6xx_draw(g, CP_DRAW_INDX_OFFSET, draw, 7);
+    regs[RB_RESOLVE_BASE] = 0x60000;
+    regs[RB_RESOLVE_OPERATION] = RESOLVE_STORE;
+    a6xx_resolve(g);
+    regs[RB_RESOLVE_OPERATION] = RESOLVE_CLEAR | 0xf << 4;
+    a6xx_resolve(g);
+    regs[RB_RESOLVE_OPERATION] = RESOLVE_LOAD;
+    a6xx_resolve(g);
+    regs[RB_MRT(0)] = 0xf << 7;
+    regs[RB_STENCIL_CNTL] = STENCIL_ENABLE | 2 << 8;
+    a6xx_draw(g, CP_DRAW_INDX_OFFSET, draw, 7);
+    regs[RB_RESOLVE_INFO] = 0x30 << 7;
+    regs[RB_RESOLVE_GMEM_BASE] = 0;
+    regs[RB_RESOLVE_BASE] = 0x20000;
+    regs[RB_RESOLVE_OPERATION] = RESOLVE_STORE;
+    a6xx_resolve(g);
+    settle();
+    for (int i = front = 0; i < 32 * 32; i++) {
+        front += at(0x20000, i % 32, i / 32, false) >> 24 !=
+                 picture[0][i] >> 24;
+    }
+    EQ(front < 64, 1);
+
+    /* A picture that goes to four samples and back stays the same */
+    regs[RB_RESOLVE_BASE] = 0x10000;
+    regs[RB_RESOLVE_OPERATION] = RESOLVE_LOAD;
+    a6xx_resolve(g);
+    regs[RB_RESOLVE_BASE] = 0x30000;
+    regs[RB_RESOLVE_OPERATION] = RESOLVE_STORE;
+    a6xx_resolve(g);
+    settle();
+    for (int i = 0; i < 32 * 32; i++) {
+        EQ(at(0x30000, i % 32, i / 32, false), picture[0][i]);
+    }
+    regs[RB_DEST_MSAA_CNTL] = regs[RB_RAS_MSAA_CNTL] = 0;
+    regs[RB_RESOLVE_GMEM_INFO] = 0;
+    regs[RB_STENCIL_CNTL] = regs[RB_DEPTH_BUFFER_INFO] = 0;
+    test_position();
+}
+
 int main(void)
 {
     void *p;
@@ -763,6 +1025,21 @@ int main(void)
     test_drawn_texture();
     test_video_texture();
     test_drawing();
+    test_faces();
+#ifdef CONFIG_MSM_A6XX_GL
+    /* The same again with the graphics card, if there is one */
+    a6xx_metal_init(g);
+    if (g->metal) {
+        uint32_t refused;
+
+        test_drawing();
+        test_faces();
+        refused = a6xx_gl_refused(g);
+        /* Five copies are from memory, which is not for the graphics card */
+        EQ(refused, 5);
+        a6xx_metal_destroy(g);
+    }
+#endif
     printf("RESULT: %s\n", fails ? "FAIL" : "PASS");
     return !!fails;
 }

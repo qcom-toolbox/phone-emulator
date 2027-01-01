@@ -1,7 +1,8 @@
 #!/usr/bin/env python3
 """Test the Adreno 619 model without a phone. Usage: a6xx.py [qemu-build-directory]
 
-Compiles a6xx.c with the flags that QEMU itself was compiled with.
+Compiles a6xx.c with the flags that QEMU itself was compiled with. If that has the
+OpenGL renderer, its pictures are compared with the software's.
 """
 import json, os, shlex, subprocess, sys, tempfile
 from pathlib import Path
@@ -31,7 +32,8 @@ with tempfile.TemporaryDirectory() as tmp:
     # Nothing here calls the few functions of QEMU that are missing
     missing = "-Wl,-undefined,dynamic_lookup" if sys.platform == "darwin" else \
         "-Wl,--unresolved-symbols=ignore-all"
+    opengl = [str(SOURCES / "msm_a6xx_gl.c")] if "-DCONFIG_MSM_A6XX_GL" in flags else []
     subprocess.check_call([compiler, *flags, "-UCONFIG_MSM_A6XX_METAL",
-                           f"-I{SOURCES}", str(HERE / "a6xx.c"),
-                           "-o", f"{tmp}/a6xx", missing, *libs], cwd=entry["directory"])
+                           f"-I{SOURCES}", str(HERE / "a6xx.c"), *opengl,
+                           "-o", f"{tmp}/a6xx", missing, *libs, "-lm"], cwd=entry["directory"])
     sys.exit(subprocess.call([f"{tmp}/a6xx"]))

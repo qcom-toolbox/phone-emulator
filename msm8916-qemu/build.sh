@@ -142,6 +142,15 @@ if a6xx_metal_dep.found()
     a6xx_metal_dep,
     declare_dependency(compile_args: ['-DCONFIG_MSM_A6XX_METAL']),
   ])
+elif host_os == 'linux' and cc.has_header('EGL/egl.h') and cc.has_header('GL/glcorearb.h')
+  # The library itself is loaded when the phone starts
+  system_ss.add(when: 'CONFIG_MSM_A6XX', if_true: [
+    files('msm_a6xx.c', 'msm_a6xx_gmu.c', 'msm_a6xx_draw.c',
+          'msm_a6xx_shader.c', 'msm_a6xx_surface.c', 'msm_a6xx_texture.c',
+          'msm_a6xx_gl.c'),
+    cc.find_library('dl', required: false),
+    declare_dependency(compile_args: ['-DCONFIG_MSM_A6XX_GL']),
+  ])
 else
   system_ss.add(when: 'CONFIG_MSM_A6XX', if_true: files(
     'msm_a6xx.c', 'msm_a6xx_gmu.c', 'msm_a6xx_draw.c',

@@ -758,12 +758,13 @@ static void fragment_inputs(Raster *r, const A6xxVec *b1, const A6xxVec *b2,
     }
     prefetch(r, &v[0], &v[1]);
     if (extract32(id2, 16, 8) < A6XX_REG_NONE) {
+        /* The place on the screen is an integer, in sixteenths of a pixel */
         for (unsigned i = 0; i < x->n; i++) {
-            v[0].f[i] = r->px[i] + 0.5f;
-            v[1].f[i] = r->py[i] + 0.5f;
+            v[0].i[i] = r->px[i] * 16 + 8;
+            v[1].i[i] = r->py[i] * 16 + 8;
         }
-        set_input(x, extract32(id2, 16, 8), false, true, &v[0]);
-        set_input(x, extract32(id2, 16, 8) + 1, false, true, &v[1]);
+        set_input(x, extract32(id2, 16, 8), false, false, &v[0]);
+        set_input(x, extract32(id2, 16, 8) + 1, false, false, &v[1]);
     }
     for (unsigned i = 0; i < x->n; i++) {
         v[0].f[i] = r->zs[i];

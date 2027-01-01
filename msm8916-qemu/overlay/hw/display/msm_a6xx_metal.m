@@ -3667,12 +3667,13 @@ static NSString *msl_compile_fs(MslEmit *e)
     }
 
     if (extract32(id2, 16, 8) < A6XX_REG_NONE) {
+        /* The place on the screen is an integer, in sixteenths of a pixel */
         unsigned rg = extract32(id2, 16, 8);
         g_string_append(body, "  ");
         msl_append_r(e, body, rg);
-        g_string_append(body, " = as_type<uint>(pos.x + float(u.off_x));\n  ");
+        g_string_append(body, " = uint(int(pos.x) + int(u.off_x)) * 16u + 8u;\n  ");
         msl_append_r(e, body, rg + 1);
-        g_string_append(body, " = as_type<uint>(pos.y + float(u.off_y));\n");
+        g_string_append(body, " = uint(int(pos.y) + int(u.off_y)) * 16u + 8u;\n");
     }
     if (extract32(id2, 24, 8) < A6XX_REG_NONE) {
         unsigned rg = extract32(id2, 24, 8);

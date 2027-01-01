@@ -26,7 +26,10 @@ ASK_TIMES = 5           # Android can be too busy to answer
 # its watchdog would take the emulated processors for stuck, and start it again.
 # That goes on for some minutes after "boot completed". At full clock, Android
 # ends programs that take too long and starts them again, which never settles.
-START_DIVISOR = 4
+# Half the speed is enough on a PC with many cores (tried with 16, which run 32
+# threads).
+START_DIVISOR = 2 if (sys.platform == "linux" and
+                      (os.cpu_count() or 1) >= 24) else 4
 CALM_CORES, CALM_SECS = 2.5, 30     # Calm: it uses fewer of the PC's cores
 MAX_BUSY_SECS = 900                 # But no longer than this
 os.environ["PATH"] += ":/usr/sbin"      # The tests need tools from there
@@ -209,14 +212,26 @@ class Fairphone(phone_gui.Machine):
             secs = secs * 60 + float(part)
         return secs + int(days or 0) * 86400
 
+    def attach(self, phone):
+        """Take the USB cable from the link, which the caller holds, for ADB"""
+        self.link.drop()
+        end = time.time() + 3
+        while self.link.device is not None and time.time() < end:
+            time.sleep(0.05)
+        key = self.tests.AdbKey(str(self.folder / "key"))
+        # Android sets its USB up again when a computer has gone. That takes a
+        # moment, and who connects too early is thrown out.
+        for attempt in range(ASK_TIMES):
+            time.sleep(0.4)
+            try:
+                return self.tests.Adb(phone.port, 20, key=key)
+            except OSError:
+                if attempt == ASK_TIMES - 1 or not self.running():
+                    raise
+
     def shell(self, phone, command, timeout=20):
         with self.adb, self.link.held:
-            self.link.drop()
-            end = time.time() + 3
-            while self.link.device is not None and time.time() < end:
-                time.sleep(0.05)
-            adb = self.tests.Adb(phone.port, 20, key=self.tests.AdbKey(
-                str(self.folder / "key")))
+            adb = self.attach(phone)
             try:
                 return adb.shell(command, timeout)
             finally:
@@ -226,9 +241,7 @@ class Fairphone(phone_gui.Machine):
         """Wait for boot_completed and run one-time housekeeping in one hop"""
         try:
             with self.adb, self.link.held:
-                self.link.drop()
-                adb = self.tests.Adb(phone.port, 20, key=self.tests.AdbKey(
-                    str(self.folder / "key")))
+                adb = self.attach(phone)
                 try:
                     out = adb.shell(
                         '[ "$(getprop sys.boot_completed)" = 1 ] || exit 0; '

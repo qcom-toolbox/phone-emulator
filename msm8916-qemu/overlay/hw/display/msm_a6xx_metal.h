@@ -1,5 +1,5 @@
 /*
- * Qualcomm Adreno 619 graphics processor: Apple Metal hardware backend
+ * Qualcomm Adreno 619 graphics processor: hardware backends
  *
  * SPDX-License-Identifier: GPL-2.0-or-later
  */
@@ -51,7 +51,8 @@ typedef struct A6xxMetalDraw {
     float blend_color[4];
 } A6xxMetalDraw;
 
-#ifdef CONFIG_MSM_A6XX_METAL
+/* By msm_a6xx_metal.m on a Mac, by msm_a6xx_gl.c with OpenGL elsewhere */
+#if defined(CONFIG_MSM_A6XX_METAL) || defined(CONFIG_MSM_A6XX_GL)
 
 void a6xx_metal_init(MsmA6xxGfx *g);
 void a6xx_metal_destroy(MsmA6xxGfx *g);
@@ -85,6 +86,9 @@ bool a6xx_metal_blit(MsmA6xxGfx *g);
 bool a6xx_metal_draw(MsmA6xxGfx *g, const A6xxMetalDraw *d,
                      const A6xxMetalTri *tris, uint32_t n_tris,
                      const float *tri_vars, uint32_t var_floats);
+
+/* How much the OpenGL backend has left to the software renderer, for tests */
+uint64_t a6xx_gl_refused(MsmA6xxGfx *g);
 
 #else
 

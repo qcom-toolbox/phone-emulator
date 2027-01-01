@@ -110,17 +110,24 @@ The window needs X11 or XWayland. Tried from start to end on Arch Linux only, in
 
 The Fairphone 4 (`-M fairphone4`) runs its own unmodified firmware (XBL, AOP, TrustZone, hypervisor, UEFI, ABL), Fastboot, Recovery and Android 15 with its own Adreno 619 graphics driver, camera pipeline, NFC controller, virtual LTE modem (3GPP test PLMN `001-01` and official test IMEI `004999010640000`) and single-AP shared Wi-Fi (`"Fairphone Wi-Fi"` via QEMU `libslirp` user-mode NAT); see [fairphone4-plan.md](../fairphone4-plan.md) for hardware details and limits.
 
-**One-command setup (macOS and Linux).** You need the Fairphone 4's factory firmware images (`rawprogram*.xml`, `super.img`, `userdata.img`, `frp_for_factory.img`, etc. — not included in this repository) as a folder or `.zip`/`.tar.*` archive:
+**One-command setup (macOS, Linux and, for Windows, WSL).** You need the Fairphone 4's factory firmware images (`rawprogram*.xml`, `super.img`, `userdata.img`, `frp_for_factory.img`, etc. — not included in this repository) as a folder or `.zip`/`.tar.*` archive:
 
 ```
 # macOS (uses Apple Silicon HVF acceleration automatically on M3 or later)
 bash gui/setup_fp4_mac.sh /path/to/fairphone4-firmware
 
-# Linux
+# Linux, or WSL on Windows
 bash gui/setup_fp4_linux.sh /path/to/fairphone4-firmware
 ```
 
 Each script checks and offers to install missing build and runtime dependencies (Homebrew on macOS; `pacman`, `dnf`, `zypper` or `apt-get` on Linux), builds QEMU via `build.sh`, prepares `~/msm8916-qemu/work-fp4` (first run takes about 15 minutes and ~10 GB), and installs the desktop app (`~/Applications/Fairphone 4.app` on macOS, or `~/.local/bin/fairphone4` and an application-menu launcher on Linux). Run the script again without a firmware path to rebuild QEMU and update the app without recreating storage; on Linux, `--uninstall` removes the launcher while keeping phone storage.
+
+**On Windows** the emulator and the phone's storage are in WSL, and the window is a Windows program:
+
+1. In WSL (tried with Ubuntu 24.04), run `setup_fp4_linux.sh` as above.
+2. In Windows, `python gui\build_setup.py --fairphone` makes **Fairphone 4 Setup.exe**. It copies the app to `%LOCALAPPDATA%\Programs\Fairphone4` and puts "Fairphone 4" on the desktop and in the Start menu. It needs Python from python.org. Windows' Settings > Apps removes the app, but not the phone's storage in WSL.
+
+Without installing: `pythonw gui\fp4_app.pyw [--distro Ubuntu] [<folder in WSL>]`, `~/msm8916-qemu/work-fp4` unless given. The mouse and keyboard mode needs `adb` in WSL (`sudo apt install adb`).
 
 Without the installer scripts, build QEMU with `bash build.sh`, prepare storage with `python3 tests/fp4_android.py <firmware folder> ~/msm8916-qemu/work-fp4`, and launch:
 
@@ -133,9 +140,10 @@ python3 gui/fp4_app.pyw [~/msm8916-qemu/work-fp4]
 - **Real frame and side keys.** The window uses a Fairphone 4 front frame with right-side Volume Up, Volume Down and Power buttons. Drag the frame to move the window; closing the window asks Android to shut down cleanly.
 - **ADB and Fastboot.** Click the **`>_`** button on the floating toolbar (or **ADB & Fastboot connection…** in the `⋯` menu) to see USB status, switch the USB cable between computer and wall charger, copy ready-to-use `adb` (`127.0.0.1:8937`) and `fastboot` (`tcp:127.0.0.1:8938`) commands, or open a terminal preconfigured with `ANDROID_SERIAL` and `fastboot`. On first ADB connection from your computer, accept the "Allow USB debugging?" prompt on the phone's screen.
 - **Fastboot and Recovery.** Use **Boot / Restart into** in the **`>_`** window (or **Restart into Android / Fastboot / Recovery** in the `⋯` menu) to boot or restart directly into Fastboot or Recovery. In Recovery, press Power + Volume Up to open the menu and Volume keys to navigate.
-- **Touchscreen or Android mouse & keyboard.** By default clicks simulate a finger on the touchscreen. Choose **Input → Mouse & keyboard (Android pointer)** in the `⋯` menu (once Android is running and ADB is authorized) to attach a virtual USB HID mouse and keyboard over `/dev/uhid` (`gui/fp4_hid.c`): the pointer is captured inside the phone frame so it never escapes while steering the real Android cursor (left-click/drag, right-click = Back, middle-click = Home, scroll wheel) and full keyboard input. Press **Control+Option** (macOS) or **Ctrl+Alt** (Linux) — or switch windows — to release the pointer, click the screen to capture it again, or switch back to **Touchscreen (simulated finger)** at any time.
+- **Touchscreen or Android mouse & keyboard.** By default clicks simulate a finger on the touchscreen. Choose **Input → Mouse & keyboard (Android pointer)** in the `⋯` menu (once Android is running and ADB is authorized) to attach a virtual USB HID mouse and keyboard over `/dev/uhid` (`gui/fp4_hid.c`): the pointer is captured inside the phone frame so it never escapes while steering the real Android cursor (left-click/drag, right-click = Back, middle-click = Home, scroll wheel) and full keyboard input. Press **Control+Option** (macOS) or **Ctrl+Alt** (Linux and Windows) — or switch windows — to release the pointer, click the screen to capture it again, or switch back to **Touchscreen (simulated finger)** at any time.
 - **Shared Wi-Fi and virtual LTE modem.** Unmodified Android 15 sees a virtual LTE cell tower (3GPP test PLMN `001-01`, 4 bars) with the official 3GPP/GSMA test IMEI (`004999010640000`, never a real device identity) so telephony-dependent apps such as My Fairphone work without crashing. Turning Wi-Fi on in Android Settings discovers a single open network, **`Fairphone Wi-Fi`**, bridged directly to your computer's internet connection via QEMU user-mode NAT (`libslirp`, enabled automatically by `Fairphone 4.app` and `tests/fp4_android.py`).
 - **Speed mode & Metal GPU acceleration (macOS).** On Apple M3 or later Macs, 64-bit Android code runs natively through Hypervisor.framework (`FP4_M4=1`, bringing cold boot from ~7 minutes down to ~1.5–2 minutes). Use **Speed** in the `⋯` menu (or `FP4_M4=0`) to switch to software-only TCG emulation. On macOS, the emulated Adreno 619 GPU also automatically accelerates fragment shading, blending, GMEM tile resolves, and blits on the Mac's GPU via Apple Metal (`msm_a6xx_metal.m`), reducing Android UI median frame times from ~4,650 ms (software) to ~150 ms on an Apple M4. Set `FP4_METAL=0` to force software GPU rendering (or `FP4_METAL_LOG=1` for Metal diagnostics).
+- **OpenGL GPU acceleration (Windows and Linux).** `msm_a6xx_gl.c` does the same with OpenGL 4.5: the phone's shaders are translated to GLSL and run on the computer's graphics card. In WSL that is the card of the Windows PC, through Mesa's Direct3D 12 driver (`GALLIUM_DRIVER=d3d12`, which the emulator chooses by itself there). Without a graphics card the software renderer draws; the emulator says at its start which of them it uses. `FP4_GL=0` forces software, `FP4_GL=force` accepts OpenGL in software too, `FP4_GL_LOG=1` prints numbers every 10 s. The processor remains software-only there: a PC is not an Arm computer. On a Ryzen 9 5950X with a GeForce RTX 5070 Ti, a picture takes 130 ms (median while scrolling in Settings), or 200 ms in the first minutes, when Android is still busy, where the software renderer took 1,150 to 1,450 ms. The start of Android, about 7 minutes, is work for the processor and no faster with it.
 
 ### In a web browser
 
@@ -158,7 +166,7 @@ It prints the address to open. `<disk.qcow2>` keeps the phone's state; the first
 | `tests/fp4_fastboot.py <firmware folder>` | The second phone's own Fastboot answers on USB, says that it is locked, refuses to erase, write and unlock, and is still locked at the next start |
 | `tests/fp4_recovery.py <firmware folder>` | The second phone's own Recovery starts, shows its screen and obeys the keys; the kernel sees a finger |
 | `tests/fp4_android.py <firmware folder> <prepared folder>` | The second phone's own Android starts from unchanged partitions, on encrypted storage, and `adb shell` works on it. The first run prepares the phone, which takes 15 minutes and 10 GB |
-| `tests/a6xx.py <qemu build folder>` (no firmware needed) | The second phone's GPU model: number formats, shader instructions, textures, the internal memory and drawing |
+| `tests/a6xx.py <qemu build folder>` (no firmware needed) | The second phone's GPU model: number formats, shader instructions, textures, the internal memory and drawing. With a graphics card, drawing is repeated on it and compared |
 | `tests/m4test.py` (no firmware needed, Apple M3+) | 64-bit EL1/EL0 Hypervisor.framework execution alongside TCG on 8 cores |
 | `tests/twrp.py <wt.img> <twrp.img>` | Flash TWRP, then screen, touch, ADB, clock, battery, temperatures, every sensor, notification light, saving and resuming, restarts (2 to 4 minutes) |
 | `tests/android.py [--full] <wt.img> <twrp.img> [result.qcow2]` | `adb shell` on Xiaomi's original Android, its services and sensors, unplugging the cable (1 to 3 minutes); `--full` waits until Android has started completely, looks for the setup assistant on the screen and asks the graphics driver for failures (about 15 minutes) |

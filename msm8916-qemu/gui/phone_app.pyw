@@ -59,6 +59,10 @@ class Backend:
     """The program in WSL that runs the phone"""
 
     program = "phone_gui.py"
+    file = ""                   # What the phone's folder contains, if it is one
+    machine = "wt88047"
+    compiler = "arm-none-eabi-gcc"          # For the first boot code
+    package = "gcc-arm-none-eabi"
 
     def __init__(self, port, distro, disk):
         self.port, self.distro, self.disk = port, distro, disk
@@ -118,13 +122,17 @@ class Backend:
             return None
         test = ('[ -x "${QEMU:-$HOME/msm8916-qemu/qemu/build/'
                 'qemu-system-aarch64}" ] || { echo NOQEMU; exit; }; '
-                '[ -f "${0/#\\~/$HOME}" ] || { echo NODISK; exit; }; '
-                'command -v arm-none-eabi-gcc >/dev/null || echo NOGCC; '
+                '[ -f "${0/#\\~/$HOME}$1" ] || { echo NODISK; exit; }; '
+                'command -v "$2" >/dev/null || echo NOGCC; '
+                '"${QEMU:-$HOME/msm8916-qemu/qemu/build/'
+                'qemu-system-aarch64}" -M help | grep -q "^$3 " || '
+                'echo OLDQEMU; '
                 'echo READY')
         try:
             r = subprocess.run(
                 ["wsl.exe", "-d", self.distro, "--exec", "bash", "-c", test,
-                 self.disk], stdin=subprocess.DEVNULL, capture_output=True,
+                 self.disk, self.file, self.compiler, self.machine],
+                stdin=subprocess.DEVNULL, capture_output=True,
                 timeout=90, creationflags=subprocess.CREATE_NO_WINDOW,
                 env={**os.environ, "WSL_UTF8": "1"})
         except FileNotFoundError:
@@ -144,7 +152,11 @@ class Backend:
                     f"{self.distro}")
         if "NOGCC" in text:
             return (f"A program is missing. Open {self.distro} and run:\n"
-                    "sudo apt install gcc-arm-none-eabi")
+                    f"sudo apt install {self.package}")
+        if "OLDQEMU" in text:
+            return (f"The emulator is from before this phone. Open "
+                    f"{self.distro} in the project's folder and run: "
+                    "bash build.sh")
         if "READY" not in text:
             return (f"{self.distro} in WSL does not start:\n"
                     f"{text.strip()[-600:]}")
@@ -164,9 +176,9 @@ class Backend:
         if WINDOWS:
             # Without --exec another shell would expand the arguments
             command = ["wsl.exe", "-d", self.distro, "--cd", HERE, "--exec",
-                       "bash", "-c", 'exec python3 phone_gui.py --wait '
+                       "bash", "-c", 'exec python3 "$2" --wait '
                        '--port "$0" "${1/#\\~/$HOME}"', str(self.port),
-                       self.disk]
+                       self.disk, self.program]
             how = {"creationflags": subprocess.CREATE_NO_WINDOW}
         else:
             # In a session of its own: Ctrl+C is for the window, which saves
@@ -1575,6 +1587,16 @@ def only_one(port):
     return False
 
 
+def prepare(name):
+    """What a program needs before its first window"""
+    if MAC:
+        mac.prepare(TITLE)
+    if WINDOWS:
+        ctypes.windll.shcore.SetProcessDpiAwareness(1)
+        # Its own button in the taskbar instead of Python's
+        ctypes.windll.shell32.SetCurrentProcessExplicitAppUserModelID(name)
+
+
 def main():
     ap = argparse.ArgumentParser(description=__doc__.split("\n")[0])
     ap.add_argument("--port", type=int, default=8916)
@@ -1583,13 +1605,7 @@ def main():
     args = ap.parse_args()
     if not only_one(args.port):
         return
-    if MAC:
-        mac.prepare(TITLE)
-    if WINDOWS:
-        ctypes.windll.shcore.SetProcessDpiAwareness(1)
-        # Its own button in the taskbar instead of Python's
-        ctypes.windll.shell32.SetCurrentProcessExplicitAppUserModelID(
-            "msm8916.redmi2")
+    prepare("msm8916.redmi2")
     backend = Backend(args.port, args.distro, args.disk)
     launcher = Launcher(backend)
     launcher.root.mainloop()
