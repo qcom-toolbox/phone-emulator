@@ -132,6 +132,7 @@ void sync_handler(void)
 
 /* Big and little cores have to see each other's invalidations too */
 #define TP_READERS (NUM_CPUS - 1)
+#define TP_BIG 0xa0000000ull
 #include "tlbtest.h"
 
 void secondary_main(uint64_t core)

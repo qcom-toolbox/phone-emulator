@@ -16,6 +16,18 @@ static uint64_t tp_l1[512] __attribute__((aligned(4096)));
 static uint64_t tp_l2[512] __attribute__((aligned(4096)));
 static volatile uint64_t tp_l3[512] __attribute__((aligned(4096)));
 static uint8_t tp_ram[2 * TP_NUM][TP_SIZE] __attribute__((aligned(4096)));
+/*
+ * With TP_BIG, where RAM of 8 MiB is free: the same for two pages of 2 MiB, of
+ * which the second has no code. They are invalidated by their first address,
+ * and read anywhere.
+ */
+#ifdef TP_BIG
+#define TP_BIG_NUM 2
+#define TP_BIG_VA(i) (TP_VA + ((i) + 1) * 0x200000ull)
+#define TP_BIG_RAM(i, n) (TP_BIG + (2 * (i) + ((n) & 1)) * 0x200000ull)
+#define TP_BIG_STEP (37 * TP_SIZE)
+static uint32_t tp_big_done;
+#endif
 static uint32_t tp_done[TP_NUM], tp_go, tp_stop, tp_left, tp_stale, tp_moved;
 static uint32_t tp_reads[TP_READERS + 1];
 
@@ -71,6 +83,19 @@ static void tp_reader(int core)
         if (got < least) {
             __atomic_add_fetch(&tp_stale, 1, __ATOMIC_SEQ_CST);
         }
+#ifdef TP_BIG
+        i = (rnd >> 20) % TP_BIG_NUM;
+        least = __atomic_load_n(&tp_big_done, __ATOMIC_ACQUIRE);
+        asm volatile("isb");
+        for (uint64_t p = TP_BIG_VA(i) + (rnd >> 16) % 4 * TP_BIG_STEP;
+             p < TP_BIG_VA(i + 1); p += 4 * TP_BIG_STEP) {
+            got = i || (rnd >> 28) % 2 ? TP_WORD(p) :
+                  ((uint32_t (*)(void))(uintptr_t)(p + 8))();
+            if (got < least) {
+                __atomic_add_fetch(&tp_stale, 1, __ATOMIC_SEQ_CST);
+            }
+        }
+#endif
         tp_reads[core]++;
     }
     tp_mmu(0);
@@ -94,6 +119,15 @@ static void tlb_test(void)
         tp_done[i] = 1;
         tp_l3[i] = (uintptr_t)tp_ram[2 * i] | normal | 3;
     }
+#ifdef TP_BIG
+    for (int i = 0; i < TP_BIG_NUM; i++) {
+        for (uint64_t k = 0; k < 0x200000; k += TP_BIG_STEP) {
+            tp_fill((uint8_t *)(uintptr_t)(TP_BIG_RAM(i, 1) + k), 1);
+        }
+        tp_l2[i + 1] = TP_BIG_RAM(i, 1) | normal | 1 | (uint64_t)i << 54;
+    }
+    tp_big_done = 1;
+#endif
     tp_mmu(1);
     __atomic_store_n(&tp_go, 1, __ATOMIC_RELEASE);
 
@@ -108,6 +142,18 @@ static void tlb_test(void)
             tp_fill(tp_ram[2 * i + (n & 1)], 0);
             tp_moved++;
         }
+#ifdef TP_BIG
+        for (int i = 0; i < TP_BIG_NUM; i++) {
+            for (uint64_t k = 0; k < 0x200000; k += TP_BIG_STEP) {
+                tp_fill((uint8_t *)(uintptr_t)(TP_BIG_RAM(i, n) + k), n);
+            }
+            *(volatile uint64_t *)&tp_l2[i + 1] =
+                TP_BIG_RAM(i, n) | normal | 1 | (uint64_t)i << 54;
+            asm volatile("dsb ish; tlbi vae2is, %0; dsb ish; isb" ::
+                         "r"(TP_BIG_VA(i) >> 12));
+        }
+        __atomic_store_n(&tp_big_done, n, __ATOMIC_RELEASE);
+#endif
     }
     __atomic_store_n(&tp_stop, 1, __ATOMIC_RELEASE);
     while (__atomic_load_n(&tp_left, __ATOMIC_ACQUIRE) !=

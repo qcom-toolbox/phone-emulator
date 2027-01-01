@@ -1,0 +1,426 @@
+accel/tcg: lose less when one page is invalidated
+
+While Android starts, the CPUs invalidate tens of thousands of pages a second.
+
+- For a page in a large one, remove the entries of that large page instead of
+  the whole TLB. Programs with 2 MiB pages lost everything 2400 times a second.
+- Do not stop a CPU because it is looking up something for another process.
+- Erase only the jump cache's entries for the page, not all those with the same
+  hash. A map of the pages that have code there answers most questions at once.
+- A jump cache of four times the size: one in eight jumps missed it, mostly
+  because two places in the code had the same entry.
+- To notice writes to a page with new code, look at the address of each entry
+  first, and not at all at empty TLBs.
+
+--- a/accel/tcg/cpu-exec.c
++++ b/accel/tcg/cpu-exec.c
+@@ -219,6 +219,14 @@
+ {
+     CPUJumpCache *jc = cpu->tb_jmp_cache;
+ 
++#ifdef CONFIG_SOFTMMU
++    unsigned long bit = tb_jmp_cache_page_bit(pc);
++
++    /* Before the entry itself: others look here first */
++    if (!test_bit(bit, jc->pages)) {
++        set_bit_atomic(bit, jc->pages);
++    }
++#endif
+     jc->array[hash].pc = pc;
+     jc->array[hash].cs_base = tb->cs_base;
+     jc->array[hash].flags = tb->flags;
+--- a/accel/tcg/cputlb.c
++++ b/accel/tcg/cputlb.c
+@@ -127,7 +127,7 @@
+     desc->window_max_entries = max_entries;
+ }
+ 
+-static void tb_jmp_cache_clear_page(CPUState *cpu, vaddr page_addr)
++static void tb_jmp_cache_clear_page(CPUState *cpu, vaddr page_addr, vaddr mask)
+ {
+     CPUJumpCache *jc = cpu->tb_jmp_cache;
+     int i, i0;
+@@ -136,9 +136,15 @@
+         return;
+     }
+ 
++    if (!test_bit(tb_jmp_cache_page_bit(page_addr), jc->pages)) {
++        return;
++    }
+     i0 = tb_jmp_cache_hash_page(page_addr);
++    mask &= TARGET_PAGE_MASK;
+     for (i = 0; i < TB_JMP_PAGE_SIZE; i++) {
+-        qatomic_set(&jc->array[i0 + i].tb, NULL);
++        if (!((jc->array[i0 + i].pc ^ page_addr) & mask)) {
++            qatomic_set(&jc->array[i0 + i].tb, NULL);
++        }
+     }
+ }
+ 
+@@ -280,6 +286,8 @@
+         bitmap_zero(desc->large_pages,
+                     CPU_TLB_LARGE_UNITS * CPU_TLB_LARGE_MAPS);
+         desc->has_large_pages = false;
++        desc->has_large_code[0] = desc->has_large_code[1] = false;
++        desc->lg_max_large = 0;
+     }
+     desc->has_shared = false;
+     desc->n_nonglobal = 0;
+@@ -572,13 +580,69 @@
+                     d->large_pages + tlb_large_map(page));
+ }
+ 
+-/* Return true if the entire tlb was flushed. */
++static bool tlb_entry_covers(const CPUTLBEntry *te, const CPUTLBEntryFull *full,
++                             vaddr page, vaddr mask)
++{
++    vaddr addr = te->addr_read != -1 ? te->addr_read :
++                 te->addr_code != -1 ? te->addr_code : te->addr_write;
++
++    if (tlb_entry_is_empty(te)) {
++        return false;
++    }
++    mask &= -((vaddr)1 << MAX(full->lg_page_size, TARGET_PAGE_BITS));
++    return !((addr ^ page) & mask);
++}
++
++/*
++ * For a page that a large page may cover: find all entries of that, and remove
++ * them if @flush. Large pages are entered one small page at a time, and those
++ * up to 2 MiB have 512 consecutive places in the table.
++ */
++static bool tlb_find_large_locked(CPUTLBDesc *d, CPUTLBDescFast *f,
++                                  vaddr page, vaddr mask, bool flush)
++{
++    size_t n = tlb_n_entries(f), first = 0;
++    size_t pages = (size_t)1 << (21 - TARGET_PAGE_BITS);
++    bool found = false;
++
++    if (d->lg_max_large <= 21 && n > pages) {
++        first = (page >> TARGET_PAGE_BITS) & (n - 1) & -pages;
++        n = pages;
++    }
++    for (size_t i = first; i < first + n; i++) {
++        if (tlb_entry_covers(&f->table[i], &d->fulltlb[i], page, mask)) {
++            if (!flush) {
++                return true;
++            }
++            memset(&f->table[i], -1, sizeof(f->table[i]));
++            d->n_used_entries--;
++            found = true;
++        }
++    }
++    for (int i = 0; i < CPU_VTLB_SIZE; i++) {
++        if (tlb_entry_covers(&d->vtable[i], &d->vfulltlb[i], page, mask)) {
++            if (!flush) {
++                return true;
++            }
++            memset(&d->vtable[i], -1, sizeof(d->vtable[i]));
++            d->n_used_entries--;
++            found = true;
++        }
++    }
++    return found;
++}
++
++/*
++ * Return true if more of the jump cache must go than what is for this page:
++ * it may have code from elsewhere in a large page.
++ */
+ static bool tlb_flush_page_locked(CPUState *cpu, int midx, vaddr page)
+ {
+     /* Check if we need to flush due to large pages.  */
+     if (tlb_in_large_page(&cpu->neg.tlb.d[midx], page)) {
+-        tlb_flush_one_mmuidx_locked(cpu, midx, get_clock_realtime());
+-        return true;
++        tlb_find_large_locked(&cpu->neg.tlb.d[midx], cpu_tlb_fast(cpu, midx),
++                              page, -1, true);
++        return cpu->neg.tlb.d[midx].has_large_code[tb_jmp_cache_half(page)];
+     }
+     if (tlb_flush_entry_locked(tlb_entry(cpu, midx, page), page)) {
+         tlb_n_used_entries_dec(cpu, midx);
+@@ -606,10 +670,17 @@
+               (context != -1 && context != s->context)))) {
+             continue;
+         }
+-        if (mask < s->f.mask || tlb_in_large_page(&s->d, page)) {
++        if (mask < s->f.mask) {
+             s->valid = false;
+             continue;
+         }
++        if (tlb_in_large_page(&s->d, page)) {
++            tlb_find_large_locked(&s->d, &s->f, page, mask, true);
++            if (s->d.has_large_code[tb_jmp_cache_half(page)]) {
++                s->valid = false;
++            }
++            continue;
++        }
+         te = &s->f.table[(page >> TARGET_PAGE_BITS) &
+                          (s->f.mask >> CPU_TLB_ENTRY_BITS)];
+         if (tlb_flush_entry_mask_locked(te, page, mask)) {
+@@ -661,8 +732,8 @@
+         tb_jmp_cache_renew(cpu, !tb_jmp_cache_half(addr),
+                            tb_jmp_cache_half(addr));
+     } else {
+-        tb_jmp_cache_clear_page(cpu, addr - TARGET_PAGE_SIZE);
+-        tb_jmp_cache_clear_page(cpu, addr);
++        tb_jmp_cache_clear_page(cpu, addr - TARGET_PAGE_SIZE, -1);
++        tb_jmp_cache_clear_page(cpu, addr, -1);
+     }
+ }
+ 
+@@ -739,11 +810,19 @@
+     CPUJumpCache *jc = cpu->tb_jmp_cache;
+     bool found = false;
+ 
+-    if (!jc || qatomic_load_acquire(&tlb->c.filling)) {
++    bool filling = qatomic_load_acquire(&tlb->c.filling);
++
++    if (!jc) {
+         return true;
+     }
+ 
+     qemu_spin_lock(&tlb->c.lock);
++    /* What it looks up for another context is not meant; that cannot change. */
++    if (filling && (context == -1 || tb_jmp_cache_half(addr) ||
++                    tlb->c.context == -1 || tlb->c.context == context)) {
++        qemu_spin_unlock(&tlb->c.lock);
++        return true;
++    }
+     /* It does not use these now, so they can be flushed from here.  */
+     tlb_flush_saved_page_locked(cpu, addr, mask, idxmap, context);
+     for (int midx = 0; midx < NB_MMU_MODES && !found; midx++) {
+@@ -754,26 +833,43 @@
+             continue;
+         }
+         found = mask < cpu_tlb_fast(cpu, midx)->mask ||
+-                tlb_in_large_page(d, addr) ||
+                 tlb_hit_page_mask_anyprot(tlb_entry(cpu, midx, addr),
+-                                          addr, mask);
++                                          addr, mask) ||
++                (tlb_in_large_page(d, addr) &&
++                 (d->has_large_code[tb_jmp_cache_half(addr)] ||
++                  tlb_find_large_locked(d, cpu_tlb_fast(cpu, midx), addr,
++                                        mask, false)));
+         for (int i = 0; i < CPU_VTLB_SIZE && !found; i++) {
+             found = tlb_hit_page_mask_anyprot(&d->vtable[i], addr, mask);
+         }
+     }
+-    qemu_spin_unlock(&tlb->c.lock);
+ 
+-    /* Code can also reach into the page from the previous one.  */
++    /*
++     * Code can also reach into the page from the previous one. With the lock,
++     * because it cannot go back to another context meanwhile, for which the
++     * entries of older generations may be.
++     */
+     for (int n = 0; n < 2 && !found; n++) {
+         vaddr page = addr - n * TARGET_PAGE_SIZE;
+         int first = tb_jmp_cache_hash_page(page);
+ 
++        if (!test_bit(tb_jmp_cache_page_bit(page), jc->pages)) {
++            continue;
++        }
+         for (int i = first; i < first + TB_JMP_PAGE_SIZE && !found; i++) {
+-            found = qatomic_read(&jc->array[i].tb) &&
+-                    !((qatomic_read(&jc->array[i].pc) ^ page) &
+-                      TARGET_PAGE_MASK & mask);
++            if (qatomic_read(&jc->array[i].tb) &&
++                !((qatomic_read(&jc->array[i].pc) ^ page) &
++                  TARGET_PAGE_MASK & mask)) {
++                if (qatomic_read(&jc->array[i].generation) ==
++                    qatomic_read(&jc->generation[tb_jmp_cache_half(page)])) {
++                    found = true;
++                } else {
++                    qatomic_set(&jc->array[i].tb, NULL);
++                }
++            }
+         }
+     }
++    qemu_spin_unlock(&tlb->c.lock);
+     return found;
+ }
+ 
+@@ -878,8 +974,12 @@
+     for (vaddr i = 0; i < len; i += 1 << CPU_TLB_LARGE_BITS) {
+         if (tlb_in_large_page(d, addr + i) ||
+             tlb_in_large_page(d, addr + len - 1)) {
+-            tlb_flush_one_mmuidx_locked(cpu, midx, get_clock_realtime());
+-            return true;
++            if (len > TARGET_PAGE_SIZE) {
++                tlb_flush_one_mmuidx_locked(cpu, midx, get_clock_realtime());
++                return true;
++            }
++            tlb_find_large_locked(d, f, addr, mask, true);
++            return d->has_large_code[tb_jmp_cache_half(addr)];
+         }
+     }
+ 
+@@ -945,7 +1045,7 @@
+      */
+     d.addr -= TARGET_PAGE_SIZE;
+     for (vaddr i = 0, n = d.len / TARGET_PAGE_SIZE + 1; i < n; i++) {
+-        tb_jmp_cache_clear_page(cpu, d.addr);
++        tb_jmp_cache_clear_page(cpu, d.addr, MAKE_64BIT_MASK(0, d.bits));
+         d.addr += TARGET_PAGE_SIZE;
+     }
+ }
+@@ -1132,14 +1232,17 @@
+                                          uintptr_t start, uintptr_t length)
+ {
+     const uintptr_t addr = ent->addr_write;
+-    int flags = addr | full->slow_flags[MMU_DATA_STORE];
++    int flags;
++
++    /* First what needs no other memory: this looks at whole tables */
++    if ((addr & TARGET_PAGE_MASK) + ent->addend - start >= length) {
++        return;
++    }
++    flags = addr | full->slow_flags[MMU_DATA_STORE];
+ 
+     flags &= TLB_INVALID_MASK | TLB_MMIO | TLB_DISCARD_WRITE | TLB_NOTDIRTY;
+     if (flags == 0) {
+-        uintptr_t host = (addr & TARGET_PAGE_MASK) + ent->addend;
+-        if ((host - start) < length) {
+-            qatomic_set(&ent->addr_write, addr | TLB_NOTDIRTY);
+-        }
++        qatomic_set(&ent->addr_write, addr | TLB_NOTDIRTY);
+     }
+ }
+ 
+@@ -1168,6 +1271,10 @@
+         unsigned int n = tlb_n_entries(fast);
+         unsigned int i;
+ 
++        /* A mode which is not dirty is empty */
++        if (!(cpu->neg.tlb.c.dirty >> mmu_idx & 1)) {
++            continue;
++        }
+         for (i = 0; i < n; i++) {
+             tlb_reset_dirty_range_locked(&desc->fulltlb[i], &fast->table[i],
+                                          start, length);
+@@ -1266,7 +1373,7 @@
+     MMUIdxMap user = (MMUIdxMap)1 << user_idx;
+     int64_t now = get_clock_realtime();
+     CPUTLBContext *s, *saved = NULL;
+-    bool high, hit;
++    bool high, hit, low = false;
+ 
+     assert_cpu_is_self_or_stopped(cpu);
+     if (unlikely(!jc)) {
+@@ -1341,12 +1448,15 @@
+         int midx = ctz32(work);
+ 
+         if (tlb_is_crowded(&cpu->neg.tlb.d[midx], cpu_tlb_fast(cpu, midx))) {
++            /* Then the map that the jump cache depends on is lost */
++            high |= cpu->neg.tlb.d[midx].has_large_code[1];
++            low |= cpu->neg.tlb.d[midx].has_large_code[0];
+             tlb_flush_one_mmuidx_locked(cpu, midx, now);
+         }
+     }
+     qemu_spin_unlock(&c->lock);
+ 
+-    tb_jmp_cache_renew(cpu, !hit, high);
++    tb_jmp_cache_renew(cpu, !hit || low, high);
+ }
+ 
+ static void tlb_flush_context_async_work(CPUState *cpu, run_on_cpu_data data)
+@@ -1407,10 +1517,10 @@
+         if (!flush_reaches(src_cpu, cpu)) {
+             continue;
+         }
+-        current = qatomic_load_acquire(&c->filling);
+         qemu_spin_lock(&c->lock);
+         tlb_drop_saved_locked(cpu, context);
+-        current |= c->context == -1 || c->context == context;
++        /* This also covers what it is looking up just now */
++        current = c->context == -1 || c->context == context;
+         qemu_spin_unlock(&c->lock);
+         if (current) {
+             flush_on_cpu(cpu, fn, RUN_ON_CPU_TARGET_PTR(context));
+@@ -1527,6 +1637,10 @@
+     } else {
+         sz = (hwaddr)1 << full->lg_page_size;
+         tlb_add_large_page(cpu, mmu_idx, addr, sz);
++        desc->lg_max_large = MAX(desc->lg_max_large, full->lg_page_size);
++        if (full->prot & PAGE_EXEC) {
++            desc->has_large_code[tb_jmp_cache_half(addr)] = true;
++        }
+     }
+     addr_page = addr & TARGET_PAGE_MASK;
+     paddr_page = full->phys_addr & TARGET_PAGE_MASK;
+--- a/accel/tcg/tb-hash.h
++++ b/accel/tcg/tb-hash.h
+@@ -31,7 +31,7 @@
+ /* Only the bottom TB_JMP_PAGE_BITS of the jump cache hash bits vary for
+    addresses on the same page.  The top bits are the same.  This allows
+    TLB invalidation to quickly clear a subset of the hash table.  */
+-#define TB_JMP_PAGE_BITS (TB_JMP_CACHE_BITS / 2)
++#define TB_JMP_PAGE_BITS 6
+ #define TB_JMP_PAGE_SIZE (1 << TB_JMP_PAGE_BITS)
+ #define TB_JMP_ADDR_MASK (TB_JMP_PAGE_SIZE - 1)
+ #define TB_JMP_PAGE_MASK (TB_JMP_CACHE_SIZE - TB_JMP_PAGE_SIZE)
+@@ -43,6 +43,14 @@
+     return (tmp >> (TARGET_PAGE_BITS - TB_JMP_PAGE_BITS)) & TB_JMP_PAGE_MASK;
+ }
+ 
++/* The bit in the jump cache's map of pages. Tags of addresses do not count. */
++static inline unsigned long tb_jmp_cache_page_bit(vaddr pc)
++{
++    uint64_t page = ((uint64_t)pc << 8 >> 8) >> TARGET_PAGE_BITS;
++
++    return page * 0x9e3779b97f4a7c15ull >> 48;
++}
++
+ static inline unsigned int tb_jmp_cache_hash_func(vaddr pc)
+ {
+     vaddr tmp;
+--- a/accel/tcg/tb-jmp-cache.h
++++ b/accel/tcg/tb-jmp-cache.h
+@@ -9,11 +9,13 @@
+ #ifndef ACCEL_TCG_TB_JMP_CACHE_H
+ #define ACCEL_TCG_TB_JMP_CACHE_H
+ 
++#include "qemu/bitops.h"
+ #include "qemu/rcu.h"
+ #include "exec/cpu-common.h"
+ 
+-#define TB_JMP_CACHE_BITS 12
++#define TB_JMP_CACHE_BITS 14
+ #define TB_JMP_CACHE_SIZE (1 << TB_JMP_CACHE_BITS)
++#define TB_JMP_CACHE_PAGES (1 << 16)
+ 
+ /*
+  * Invalidated in parallel; all accesses to 'tb' must be atomic.
+@@ -34,6 +36,11 @@
+     struct rcu_head rcu;
+     uint64_t generation[2];
+     uint64_t last_generation;
++    /*
++     * Pages that may have entries: one bit for each hash of a page number. If
++     * it is not set there is nothing to look for. Most pages have no code.
++     */
++    unsigned long pages[BITS_TO_LONGS(TB_JMP_CACHE_PAGES)];
+     struct {
+         TranslationBlock *tb;
+         vaddr pc;
+--- a/accel/tcg/translate-all.c
++++ b/accel/tcg/translate-all.c
+@@ -636,4 +636,6 @@
+     for (int i = 0; i < TB_JMP_CACHE_SIZE; i++) {
+         qatomic_set(&jc->array[i].tb, NULL);
+     }
++    /* Only by the CPU itself, or when none runs: see tb_jmp_cache_set() */
++    bitmap_zero(jc->pages, TB_JMP_CACHE_PAGES);
+ }
+--- a/include/hw/core/cpu.h
++++ b/include/hw/core/cpu.h
+@@ -310,6 +310,8 @@
+      */
+     DECLARE_BITMAP(large_pages, CPU_TLB_LARGE_UNITS * CPU_TLB_LARGE_MAPS);
+     bool has_large_pages;
++    bool has_large_code[2];         /* For low and high addresses */
++    uint8_t lg_max_large;
+     /* Has entries that are not only for low addresses of one context */
+     bool has_shared;
+     /* Pages that are only for the current context; too many if at the limit */

@@ -30,6 +30,22 @@ ASK_TIMES = 5           # Android can be too busy to answer
 # threads).
 START_DIVISOR = 2 if (sys.platform == "linux" and
                       (os.cpu_count() or 1) >= 24) else 4
+# Such a PC needs that only once Android's own programs run. Before, the
+# bootloader and the kernel mostly wait.
+FIRST_DIVISOR = 1 if START_DIVISOR == 2 else START_DIVISOR
+
+
+def code_cache():
+    """QEMU's arguments for more translated code: Android fills 1 GiB"""
+    try:
+        size = os.sysconf("SC_PAGE_SIZE") * os.sysconf("SC_PHYS_PAGES")
+    except (ValueError, OSError):
+        return []
+    if sys.platform != "linux" or size < 14 << 30:
+        return []
+    return ["-accel", "tcg,thread=multi,tb-size=2047"]
+
+
 CALM_CORES, CALM_SECS = 2.5, 30     # Calm: it uses fewer of the PC's cores
 MAX_BUSY_SECS = 900                 # But no longer than this
 os.environ["PATH"] += ":/usr/sbin"      # The tests need tools from there
@@ -169,9 +185,11 @@ class Fairphone(phone_gui.Machine):
             os.environ.pop("FP4_M4", None)
             if self.native:
                 os.environ["FP4_M4"] = "1"
-            more = ["-machine", "clock-divisor="
-                    f"{1 if self.native or boot_mode == 'fastboot' else START_DIVISOR}",
-                    "-global", f"msm-mdss.frames={self.shared.name}"]
+            divisor = (1 if self.native or boot_mode == "fastboot" else
+                       START_DIVISOR if boot_mode else FIRST_DIVISOR)
+            more = ["-machine", f"clock-divisor={divisor}",
+                    "-global", f"msm-mdss.frames={self.shared.name}",
+                    *([] if self.native else code_cache())]
             if boot_mode == "recovery":
                 more += ["-global", "qcom-pmic-arb.volume-up=on"]
             self.phone = self.tests.Phone(
@@ -251,6 +269,7 @@ class Fairphone(phone_gui.Machine):
                         "|| { cmd bluetooth_manager disable; "
                         "settings put global fp4_emulator_rest 1; }; "
                         "echo BOOTED", 60)
+                    phone.answers = True
                     if "BOOTED" not in out:
                         return False
                     if self.hid_bin and os.path.exists(self.hid_bin):
@@ -264,13 +283,26 @@ class Fairphone(phone_gui.Machine):
         except (OSError, self.tests.UsbError):
             return False            # Not yet, or too busy to answer
 
+    def slow_down(self, phone):
+        """Android answers, so its watchdog runs from now on"""
+        if (self.native or START_DIVISOR == FIRST_DIVISOR or
+                not getattr(phone, "answers", False) or
+                getattr(phone, "slowed", False)):
+            return
+        with self.lock:             # Not in started(), which has the cable
+            phone.monitor.command("qom-set", path="/machine",
+                                  property="clock-divisor", value=START_DIVISOR)
+        phone.slowed = True
+
     def speed_up(self, phone, native):
         """Lets the clock run normally once Android has started and is calm"""
         try:
             while not self.started(phone):
-                time.sleep(3 if native else 10)
+                self.slow_down(phone)
+                time.sleep(3 if native or FIRST_DIVISOR == 1 else 10)
                 if phone.process.poll() is not None:
                     return
+            self.slow_down(phone)
             self.resumed = True     # So the window no longer says "Starting"
             print(f"started after {time.time() - self.since:.0f} s",
                   flush=True)
@@ -390,6 +422,8 @@ class Fairphone(phone_gui.Machine):
                     self.shell(self.phone, "sync; svc power shutdown", 60)
                     break
                 except (OSError, self.tests.UsbError) as error:
+                    if not self.running():
+                        break           # It did, before it could answer
                     if attempt == ASK_TIMES - 1:
                         raise RuntimeError(
                             "Android does not answer yet, so it cannot "

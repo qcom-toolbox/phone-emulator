@@ -14,6 +14,8 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/mman.h>
+#include <sys/mount.h>
+#include <sys/stat.h>
 #include <sys/reboot.h>
 #include <sys/wait.h>
 #include <time.h>
@@ -71,9 +73,37 @@ static void s_hop(int id,double e){int N=sysconf(_SC_NPROCESSORS_ONLN);unsigned 
   on(b);madvise(m,1024*PG,MADV_DONTNEED);*p=++n;on(a);if(*p!=n)fail("range after hop",*p,n);
   on(b);int q[2],st;pipe(q);pid_t k=fork();if(!k){char z;read(q[0],&z,1);_exit(*p!=n);}on(a);*p=++n;write(q[1],"",1);waitpid(k,&st,0);close(q[0]);close(q[1]);if(st)fail("child after hop",st,0);c++;}
  cnt[3]+=c;}
+/* large pages, with data and code, which are changed in parts */
+#define BIG (2UL<<20)
+static void s_big(int id,double e){int N=sysconf(_SC_NPROCESSORS_ONLN);unsigned s=id*131+5;uint64_t n=(uint64_t)id<<32;long c=0;
+ while(now()<e){char*m=mmap(BASE+0x40000000,2*BIG,7,MAP_PRIVATE|MAP_ANONYMOUS|MAP_FIXED,-1,0);madvise(m,2*BIG,MADV_HUGEPAGE);uint64_t v[2]={++n,++n};
+  for(int k=0;k<1024;k++)*(uint64_t*)(m+k*PG)=n+k;n+=1024;v[0]=n-1024;uint32_t x=rnd(&s)&0xffff;for(int k=0;k<1024;k+=37)code((uint32_t*)(m+k*PG+64),x+k);
+  int a=rnd(&s)%N,b=(a+1+rnd(&s)%(N-1))%N;
+  for(int r=0;r<6;r++){on(a);for(int k=0;k<1024;k+=37){if(*(uint64_t*)(m+k*PG)!=v[0]+k)fail("large page",k,0);unsigned g=((unsigned(*)(void))(m+k*PG+64))();if(g!=((x+k)&0xffff))fail("code in a large page",g,(x+k)&0xffff);}
+   int k=rnd(&s)%28*37;char*p=m+k*PG;on(b);
+   if(r&1){mprotect(p,PG,PROT_READ);on(a);if(!sigsetjmp(jb,1)){armed=1;*(volatile uint64_t*)p=5;armed=0;fail("wrote to a read-only part of a large page",5,0);}mprotect(p,PG,7);}
+   else{mmap(p,PG,7,MAP_PRIVATE|MAP_ANONYMOUS|MAP_FIXED,-1,0);*(uint64_t*)p=v[0]+k;code((uint32_t*)(p+64),x+k+7);on(a);unsigned g=((unsigned(*)(void))(p+64))();if(g!=((x+k+7)&0xffff))fail("new code in a large page",g,(x+k+7)&0xffff);code((uint32_t*)(p+64),x+k);}}
+  on(b);munmap(m,2*BIG);on(a);if(!sigsetjmp(jb,1)){armed=1;(void)*(volatile uint64_t*)(m+rnd(&s)%1024*PG);armed=0;fail("large page after munmap",1,0);}c++;}
+ cnt[4]+=c;}
+/* two large pages swap their places, which is one invalidation for each: with and without code, seen by the same thread or by one that runs meanwhile */
+#define SW (BASE+0x80000000)
+static _Atomic long sw_seq,sw_done;static int sw_exec,sw_cpu;
+static void sw_check(int w){asm volatile("isb");for(int a=0;a<2;a++)for(int k=a*19;k<512;k+=37){/* not the same places in a TLB */char*p=SW+a*BIG+k*PG;unsigned x=((a^w)+1)*1000+k;if(*(volatile uint64_t*)p!=x)fail("swapped large page",*(uint64_t*)p,x);if(sw_exec){unsigned g=((unsigned(*)(void))(p+64))();if(g!=x)fail("code in a swapped large page",g,x);}}}
+static void*sw_rd(void*u){on(sw_cpu);for(long l=0;l>=0;){long q=sw_seq;if(q==l)continue;if(q>=0)sw_check(q&1);sw_done=l=q;}return 0;}
+static void s_swap(int id,double e){int N=sysconf(_SC_NPROCESSORS_ONLN),thr=id&2,a=id%N,b=(id+N/2)%N;long c=0;pthread_t t;sw_exec=id&1;sw_cpu=a;
+ for(int i=0;i<2;i++){char*m=mmap(SW+i*BIG,BIG,sw_exec?7:3,MAP_PRIVATE|MAP_ANONYMOUS|MAP_FIXED,-1,0);madvise(m,BIG,MADV_HUGEPAGE);for(int k=0;k<512;k++){unsigned x=(i+1)*1000+k;*(uint64_t*)(m+k*PG)=x;if(sw_exec)code((uint32_t*)(m+k*PG+64),x);}}
+ if(thr){on(b);pthread_create(&t,0,sw_rd,0);}
+ while(now()<e){if(!thr){on(a);sw_check(c&1);on(b);}
+  char*A=SW,*B=A+BIG,*T=B+BIG;int f=MREMAP_MAYMOVE|MREMAP_FIXED;if(mremap(A,BIG,BIG,f,T)!=T||mremap(B,BIG,BIG,f,A)!=A||mremap(T,BIG,BIG,f,B)!=B)fail("mremap",0,0);
+  c++;if(thr){sw_seq=c;while(sw_done!=c)sched_yield();}}
+ if(thr){sw_seq=-1;pthread_join(t,0);}cnt[5]+=c;}
+static long huge(void){FILE*f=fopen("/proc/vmstat","r");char l[99];long v,r=-1;while(f&&fgets(l,99,f))if(sscanf(l,"thp_fault_alloc %ld",&v)==1)r=v;if(f)fclose(f);return r;}
 static void s_yield(int i,double e){cpu_set_t c;CPU_ZERO(&c);CPU_SET(i,&c);sched_setaffinity(0,sizeof c,&c);while(now()<e)for(int k=0;k<50;k++)sched_yield();}
-int main(void){setbuf(stdout,0);cnt=mmap(0,PG,3,MAP_SHARED|MAP_ANONYMOUS,-1,0);struct sigaction a={.sa_sigaction=segv,.sa_flags=SA_SIGINFO|SA_NODEFER};sigaction(SIGSEGV,&a,0);sigaction(SIGBUS,&a,0);sigaction(SIGILL,&a,0);
+int main(void){mkdir("/proc",0755);mount("proc","/proc","proc",0,0);setbuf(stdout,0);cnt=mmap(0,PG,3,MAP_SHARED|MAP_ANONYMOUS,-1,0);struct sigaction a={.sa_sigaction=segv,.sa_flags=SA_SIGINFO|SA_NODEFER};sigaction(SIGSEGV,&a,0);sigaction(SIGBUS,&a,0);sigaction(SIGILL,&a,0);
  printf("START %ld cpus\n",sysconf(_SC_NPROCESSORS_ONLN));
  bench("switch",12,b_pipe);bench("fork",8,b_fork);bench("map",8,b_map);bench("compute",8,b_cpu);
  cnt[0]=cnt[1]=cnt[2]=0;double e=now()+ST;int bad=0,st;for(int i=0;i<36;i++)if(!fork()){if(i<32)s_proc(i+1,e);else s_thr(i,e);_exit(0);}
- while(wait(&st)>0)bad+=st!=0;e=now()+12;{int N=sysconf(_SC_NPROCESSORS_ONLN);for(int i=0;i<N+4;i++)if(!fork()){if(i<4)s_hop(i+1,e);else s_yield(i-4,e);_exit(0);}}while(wait(&st)>0)bad+=st!=0;printf("HOPS %ld\n",cnt[3]);printf("STRESS rounds %ld reads %ld remaps %ld\nRESULT: %s\n",cnt[0],cnt[1],cnt[2],bad?"FAIL":"PASS");sync();reboot(RB_POWER_OFF);}
+ while(wait(&st)>0)bad+=st!=0;e=now()+12;{int N=sysconf(_SC_NPROCESSORS_ONLN);for(int i=0;i<N+4;i++)if(!fork()){if(i<4)s_hop(i+1,e);else s_yield(i-4,e);_exit(0);}}while(wait(&st)>0)bad+=st!=0;printf("HOPS %ld\n",cnt[3]);
+ e=now()+10;{int N=sysconf(_SC_NPROCESSORS_ONLN);for(int i=0;i<N+4;i++)if(!fork()){if(i<4)s_big(i+1,e);else s_yield(i-4,e);_exit(0);}}while(wait(&st)>0)bad+=st!=0;printf("LARGE %ld, %ld large pages\n",cnt[4],huge());if(huge()<=0)bad++;
+ e=now()+10;{int N=sysconf(_SC_NPROCESSORS_ONLN);for(int i=0;i<N+8;i++)if(!fork()){if(i<8)s_swap(i,e);else s_yield(i-8,e);_exit(0);}}while(wait(&st)>0)bad+=st!=0;printf("SWAPS %ld\n",cnt[5]);
+ printf("STRESS rounds %ld reads %ld remaps %ld\nRESULT: %s\n",cnt[0],cnt[1],cnt[2],bad?"FAIL":"PASS");sync();reboot(RB_POWER_OFF);}

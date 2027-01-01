@@ -5,8 +5,8 @@ Usage: contexts.py <arm64 kernel Image> <qemu-system-aarch64> [CPUs]
 
 Runs contexts.c in Linux on QEMU's "virt" machine: processes and threads that
 map, copy and write pages and code, and change CPUs all the time. The kernel
-needs SERIAL_AMBA_PL011_CONSOLE and ARM64_TAGGED_ADDR_ABI. Takes a minute.
-Needs aarch64-linux-gnu-gcc and cpio.
+needs SERIAL_AMBA_PL011_CONSOLE, ARM64_TAGGED_ADDR_ABI, PROC_FS and
+TRANSPARENT_HUGEPAGE. Takes a minute. Needs aarch64-linux-gnu-gcc and cpio.
 """
 import os, subprocess, sys, tempfile
 
